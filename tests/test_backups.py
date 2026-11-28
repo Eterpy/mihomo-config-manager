@@ -1,4 +1,6 @@
 from tests.helpers import link, revision
+import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -81,11 +83,15 @@ def test_analyzed_database_backup_round_trip(upload, client, application, tmp_pa
                       files={'file': ('new.yaml', current)}).status_code == 200
     with application.state.store.db.connect() as con:
         con.execute('ANALYZE')
+        original_token, = con.execute('SELECT token FROM configs WHERE id=?', (cid,)).fetchone()
     ident = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
-    assert finish(client, ident)['status'] == 'ready'
+    row = finish(client, ident)
+    assert row['status'] == 'ready'
     archive = tmp_path / 'download'
     response = client.get(f'/api/backups/{ident}/download')
     assert response.status_code == 200
+    assert len(response.content) == int(response.headers['content-length']) == row['size']
+    assert hashlib.sha256(response.content).hexdigest() == row['sha256']
     archive.write_bytes(response.content)
     for action in (unpack_verified, prepare):
         target = tmp_path / action.__name__
@@ -95,6 +101,8 @@ def test_analyzed_database_backup_round_trip(upload, client, application, tmp_pa
         assert (versions / '2.yaml').read_bytes() == current
         with sqlite3.connect(target / 'db/manager.sqlite3') as con:
             assert not con.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'sqlite_stat*'").fetchall()
+            token, = con.execute('SELECT token FROM configs WHERE id=?', (cid,)).fetchone()
+            assert (token == original_token) == (action is unpack_verified)
     with application.state.store.db.connect() as con:
         assert con.execute("SELECT 1 FROM sqlite_stat1").fetchone()
 
@@ -144,6 +152,109 @@ def test_backup_rejects_changed_snapshot_bytes(upload, client, application, monk
     assert client.get(f'/api/backups/{ident}/download').status_code == 409
     assert not list(jobs.root.glob('*.mcmbackup')) and not list(jobs.root.glob('.work-*'))
     assert application.state.store.preview(cid) == raw
+
+
+@pytest.mark.parametrize('phase', ['gzip', 'ciphertext'])
+def test_backup_rejects_corruption_before_registration(upload, client, application, monkeypatch, phase):
+    import app.backups as module
+
+    assert upload().status_code == 201
+    jobs = application.state.backups
+    original_encrypt = module.encrypt
+    injected = []
+
+    def flip_last_byte(name, directory):
+        with module.open_at(directory, name, 'r+b') as stream:
+            size = stream.seek(-1, os.SEEK_END) + 1
+            byte, = stream.read(1)
+            stream.seek(-1, os.SEEK_END)
+            stream.write(bytes([byte ^ 1]))
+            assert stream.tell() == size
+        injected.append(name)
+
+    def corrupt(source, destination, password, limit, directory):
+        if phase == 'gzip':
+            flip_last_byte(source, directory)
+        result = original_encrypt(source, destination, password, limit, directory)
+        if phase == 'ciphertext':
+            flip_last_byte(destination, directory)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, 'encrypt', corrupt)
+        created = client.post('/api/backups', json={'password': PASSWORD})
+        assert created.status_code == 202
+        ident = created.json()['id']
+        jobs.pool.submit(lambda: None).result(timeout=10)
+
+    assert injected == ['archive.tar.gz' if phase == 'gzip' else 'encrypted']
+    assert_backup_rejected_and_retry(client, jobs, ident)
+
+
+@pytest.mark.parametrize('phase', ['truncate_during_read', 'replace_at_rename', 'change_at_registration'])
+def test_backup_rejects_changed_archive_at_publication(upload, client, application, monkeypatch, phase):
+    import app.backups as module
+
+    # Keep at least two chunks of ciphertext on disk for the readback test.
+    data = b'value: ' + base64.b64encode(os.urandom(2 * module.CHUNK)) + b'\n'
+    assert upload(data).status_code == 201
+    jobs = application.state.backups
+    injected = []
+
+    read = module.HashingStream.read
+    def truncate_after_first_chunk(reader, size):
+        block = read(reader, size)
+        if reader.stream.name == 'encrypted' and not injected:
+            path, = jobs.root.glob('.work-*/encrypted')
+            assert len(block) == module.CHUNK < path.stat().st_size
+            os.truncate(path, len(block))
+            injected.append(phase)
+        return block
+
+    rename = os.replace
+    def replace_source(src, dst, **kwargs):
+        if src == 'encrypted':
+            directory = kwargs['src_dir_fd']
+            with module.open_at(directory, src, 'rb') as original, module.open_at(directory, 'copy', 'xb') as copy:
+                copy.write(original.read())
+            rename('copy', src, src_dir_fd=directory, dst_dir_fd=directory)
+            injected.append(phase)
+        return rename(src, dst, **kwargs)
+
+    update = jobs.update
+    def change_published(ident, state, **values):
+        if state == 'ready':
+            with module.open_at(values['volume'], ident + '.mcmbackup', 'r+b') as archive:
+                byte, = archive.read(1)
+                archive.seek(0)
+                archive.write(bytes([byte ^ 1]))
+            injected.append(phase)
+        return update(ident, state, **values)
+
+    with monkeypatch.context() as patch:
+        if phase == 'truncate_during_read':
+            patch.setattr(module.HashingStream, 'read', truncate_after_first_chunk)
+        elif phase == 'replace_at_rename':
+            patch.setattr(os, 'replace', replace_source)
+        else:
+            patch.setattr(jobs, 'update', change_published)
+        created = client.post('/api/backups', json={'password': PASSWORD})
+        assert created.status_code == 202
+        ident = created.json()['id']
+        jobs.pool.submit(lambda: None).result(timeout=10)
+
+    assert injected == [phase]
+    assert_backup_rejected_and_retry(client, jobs, ident)
+
+
+def assert_backup_rejected_and_retry(client, jobs, ident):
+    row = client.get('/api/backups/' + ident).json()
+    assert (row['status'], row['error_code']) == ('failed', 'storage_error')
+    assert row['size'] == 0 and row['sha256'] is None
+    assert client.get(f'/api/backups/{ident}/download').status_code == 409
+    assert not list(jobs.root.glob('*.mcmbackup')) and not list(jobs.root.glob('.work-*'))
+    retry = client.post('/api/backups', json={'password': PASSWORD})
+    assert retry.status_code == 202 and finish(client, retry.json()['id'])['status'] == 'ready'
 
 
 def test_restore_republishes_enabled_bytes_after_unpacking(upload, client, application, settings, tmp_path):

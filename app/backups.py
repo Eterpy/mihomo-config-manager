@@ -67,19 +67,48 @@ def open_at(directory, name, mode):
     return open(name, mode, opener=opener)
 
 
+class HashingStream:
+    """Count and hash bytes as they pass through a sequential reader or writer."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.size = 0
+        self.sha256 = hashlib.sha256()
+
+    def _record(self, block):
+        self.size += len(block)
+        self.sha256.update(block)
+
+    def read(self, size):
+        block = self.stream.read(size)
+        self._record(block)
+        return block
+
+    def write(self, block):
+        if self.stream.write(block) != len(block):
+            raise OSError('short archive write')
+        self._record(block)
+        return len(block)
+
+    def result(self):
+        return self.size, self.sha256.hexdigest()
+
+
 def encrypt(source, destination, password, limit, directory=None):
+    """Return (size, SHA-256) for the compressed input and the complete archive."""
     header = MAGIC + secrets.token_bytes(16) + secrets.token_bytes(12)
     ctx = Cipher(algorithms.AES(key(password, header[8:24])), modes.GCM(header[24:])).encryptor()
     ctx.authenticate_additional_data(header)
     with open_at(directory, source, 'rb') as src, open_at(directory, destination, 'xb') as out:
-        out.write(header)
-        while block := src.read(CHUNK):
-            out.write(ctx.update(block))
-            if out.tell() + 16 > limit:
+        compressed, encrypted = HashingStream(src), HashingStream(out)
+        encrypted.write(header)
+        while block := compressed.read(CHUNK):
+            encrypted.write(ctx.update(block))
+            if encrypted.size + 16 > limit:
                 raise BackupFailure('quota_exceeded')
-        out.write(ctx.finalize() + ctx.tag)
+        encrypted.write(ctx.finalize() + ctx.tag)
         out.flush()
         os.fsync(out.fileno())
+    return compressed.result(), encrypted.result()
 
 
 def decrypt(source, destination, password, limit):
@@ -228,17 +257,6 @@ def snapshot_versions(db, *, allow_statistics=True):
             if latest.get(cid) != (current, size, sha):
                 raise ValueError('current')
     return files, {'configs': len(tokens), 'versions': len(files)}
-
-
-class HashingReader:
-    def __init__(self, stream):
-        self.stream = stream
-        self.sha256 = hashlib.sha256()
-
-    def read(self, size):
-        block = self.stream.read(size)
-        self.sha256.update(block)
-        return block
 
 
 def archive_identity(info):
@@ -436,11 +454,18 @@ class Backups:
             raise AppError(404, '备份不存在')
         return dict(row)
 
-    def update(self, ident, state, *, volume=None, **values):
+    def update(self, ident, state, *, volume=None, verified_file=None, **values):
         with self.store.db.connect() as con:
             con.execute('UPDATE backup_jobs SET status=?' + ''.join(f', {k}=?' for k in values) + ' WHERE id=?', (state, *values.values(), ident))
             if volume is not None:
                 self._verify_volume(volume)
+            if verified_file is not None:
+                # SQLite may have waited for a writer. Recheck the published entry
+                # before commit. The rename itself can change the inode's ctime.
+                entry = os.stat(ident + '.mcmbackup', dir_fd=volume, follow_symlinks=False)
+                if (not os.path.samestat(entry, verified_file) or entry.st_size != verified_file.st_size
+                        or entry.st_mtime_ns != verified_file.st_mtime_ns):
+                    raise ValueError('published archive changed')
 
     def create(self, password):
         self.store._writable()
@@ -508,24 +533,37 @@ class Backups:
                     before = os.fstat(temp.fileno())
                     files, _ = snapshot_versions(db, allow_statistics=False)
                     with open_at(workspace, 'snapshot/db/manager.sqlite3', 'xb') as dest:
-                        reader = HashingReader(temp)
+                        reader = HashingStream(temp)
                         shutil.copyfileobj(reader, dest, CHUNK)
                     if archive_identity(before) != archive_identity(db.stat()):
                         raise ValueError('database snapshot changed')
                     files['db/manager.sqlite3'] = {'size': before.st_size, 'sha256': reader.sha256.hexdigest()}
-                self._pack_snapshot(workspace, files)
-                encrypt('archive.tar.gz', 'encrypted', password, quota, workspace)
-                with open_at(workspace, 'encrypted', 'rb') as stream:
-                    size = os.fstat(stream.fileno()).st_size
-                    self.check_size(size, self.store.settings.backup_max_bytes + ARCHIVE_OVERHEAD)
-                    sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+                packed = self._pack_snapshot(workspace, files)
+                compressed, encrypted = encrypt('archive.tar.gz', 'encrypted', password, quota, workspace)
+                if compressed != packed:
+                    raise ValueError('compressed archive changed before encryption')
+                size, sha = encrypted
+                self.check_size(size, self.store.settings.backup_max_bytes + ARCHIVE_OVERHEAD)
+                stream = pins.enter_context(open_at(workspace, 'encrypted', 'rb'))
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                    raise ValueError('encrypted archive size')
+                readback = HashingStream(stream)
+                while readback.read(CHUNK):
+                    if readback.size > size:
+                        raise ValueError('encrypted archive grew')
+                if readback.result() != encrypted:
+                    raise ValueError('encrypted archive digest')
                 with self.archive_lock:
                     self._verify_volume(volume)
+                    entry = os.stat('encrypted', dir_fd=workspace, follow_symlinks=False)
+                    if archive_identity(entry) != archive_identity(info):
+                        raise ValueError('encrypted archive changed before publication')
                     os.replace('encrypted', archive_name, src_dir_fd=workspace, dst_dir_fd=volume)
                     published = True
                     os.fsync(volume)
                     self._verify_volume(volume)
-                    self.update(ident, 'ready', volume=volume, size=size, sha256=sha)
+                    self.update(ident, 'ready', volume=volume, verified_file=info, size=size, sha256=sha)
             except Exception as exc:
                 code = 'storage_error'
                 if isinstance(exc, BackupFailure):
@@ -605,20 +643,23 @@ class Backups:
         if len(manifest) > 16 * 1024**2:
             raise ArchiveLimit('manifest size')
         self.check_size(tar_bytes([len(manifest), *(meta['size'] for meta in files.values())]), self.store.settings.backup_max_bytes)
-        with open_at(workspace, 'archive.tar.gz', 'xb') as output, tarfile.open(fileobj=output, mode='w:gz', format=tarfile.USTAR_FORMAT) as tar:
-            for name, meta in files.items():
-                with open_at(workspace, 'snapshot/' + name, 'rb') as src:
-                    info = tar.gettarinfo(fileobj=src, arcname=name)
-                    if not info.isreg() or info.size != meta['size']:
-                        raise ValueError('snapshot size')
-                    reader = HashingReader(src)
-                    tar.addfile(info, reader)
-                    if reader.sha256.hexdigest() != meta['sha256'] or src.read(1):
-                        raise ValueError('snapshot digest')
-            info = tarfile.TarInfo('manifest.json')
-            info.size = len(manifest)
-            info.mode = 0o600
-            tar.addfile(info, io.BytesIO(manifest))
+        with open_at(workspace, 'archive.tar.gz', 'xb') as output:
+            compressed = HashingStream(output)
+            with tarfile.open(name=output.name, fileobj=compressed, mode='w:gz', format=tarfile.USTAR_FORMAT) as tar:
+                for name, meta in files.items():
+                    with open_at(workspace, 'snapshot/' + name, 'rb') as src:
+                        info = tar.gettarinfo(fileobj=src, arcname=name)
+                        if not info.isreg() or info.size != meta['size']:
+                            raise ValueError('snapshot size')
+                        reader = HashingStream(src)
+                        tar.addfile(info, reader)
+                        if reader.sha256.hexdigest() != meta['sha256'] or src.read(1):
+                            raise ValueError('snapshot digest')
+                info = tarfile.TarInfo('manifest.json')
+                info.size = len(manifest)
+                info.mode = 0o600
+                tar.addfile(info, io.BytesIO(manifest))
+        return compressed.result()
 
     def _retry_failure(self, ident, code):
         # Retry only the terminal DB write, outside both storage locks.

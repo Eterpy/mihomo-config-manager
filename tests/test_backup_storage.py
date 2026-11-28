@@ -64,7 +64,7 @@ def test_first_failed_job_offline_restart_delete(settings, tmp_path, monkeypatch
         encrypt = archives.encrypt
         def detach(*args):
             jobs.root.rename(disk)
-            encrypt(*args)
+            return encrypt(*args)
         with monkeypatch.context() as patch:
             patch.setattr(archives, 'encrypt', detach)
             job = jobs.create(PASSWORD)['id']
