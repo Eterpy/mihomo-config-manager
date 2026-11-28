@@ -16,14 +16,17 @@ from tests.test_backups import PASSWORD, finish
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_restore_reference_rejects_another_valid_preparation(upload, client, application, tmp_path):
-    upload()
+@pytest.mark.parametrize('empty', [False, True])
+def test_restore_reference_rejects_another_valid_preparation(upload, client, application, tmp_path, empty):
+    if not empty:
+        upload()
     ident = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
     assert finish(client, ident)['status'] == 'ready'
     archive = (application.state.backups.root / (ident + '.mcmbackup'))
     old, fresh = tmp_path / 'old', tmp_path / 'fresh'
     prepare(archive, old, PASSWORD, 1024**3)
     prepare(archive, fresh, PASSWORD, 1024**3)
+    assert (old / '.restore-proof').read_bytes() != (fresh / '.restore-proof').read_bytes()
     expected = tmp_path / 'expected-proof'
     shutil.copyfile(fresh / '.restore-proof', expected)
     publications = tmp_path / "restore-published"
@@ -109,7 +112,7 @@ esac
                                      PYTHONPATH=str(ROOT), TEST_PYTHON=sys.executable,
                                      TEST_PROJECT=str(project), AUDIT_LOG=str(log)))
     assert (result.returncode == 0) == matching
-    assert 'app.restore_guard' in log.read_text()
+    assert ('app.restore_guard' in log.read_text()) == matching
     if matching:
         assert 'compose up -d --wait admin' in log.read_text()
         assert 'compose up -d --wait public' in log.read_text()

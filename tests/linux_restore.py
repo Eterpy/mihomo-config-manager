@@ -76,8 +76,12 @@ from app.services import Store
 from app.settings import Settings
 store = Store(Settings.from_env())
 source = Path('/tmp/fixture.yaml')
-source.write_bytes(b'proxies: []')
+source.write_bytes(b'fixture: history')
 item = store.create(source, source.name, 'fixture')
+source.write_bytes(b'proxies: []')
+store.replace(item['id'], source, source.name)
+with store.db.connect() as con:
+    con.execute('ANALYZE')
 backups = Backups(store)
 job = backups.create('fixture-password-for-restore')
 backups.close()
@@ -101,7 +105,10 @@ from app.witness import read_json
 from pathlib import Path
 with sqlite3.connect('file:/data/db/manager.sqlite3?mode=ro',uri=True) as con:
     assert read_json(Path('/state/token-witness.json')) == dict(format=1,committed=token_fingerprint(con),pending=None)
-    token, = con.execute('SELECT token FROM configs').fetchone()
+    ident, token = con.execute('SELECT id,token FROM configs').fetchone()
+    versions = Path('/data/private') / ident / 'versions'
+    assert (versions / '1.yaml').read_bytes() == b'fixture: history'
+    assert (versions / '2.yaml').read_bytes() == b'proxies: []'
 print(json.dumps('/s/' + token + '/profile.yaml'))
 """
             new = json.loads(compose('exec', '-T', 'admin', 'python', '-c', check, capture=True))

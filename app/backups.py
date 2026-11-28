@@ -2,10 +2,12 @@
 import concurrent.futures
 import errno
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 import gzip
 import hashlib
+import io
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -21,12 +23,15 @@ from datetime import datetime, timezone
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from .errors import AppError
+from .backup_storage import ArchiveDirectoryUnavailable, BackupStorage
 from .database import validate_schema
-from .services import atomic_copy, digest, now, sync_dir
+from .services import digest, now, open_directory
+from .witness import HASH
 
 MAGIC = b'MCMBAK01'
 HEADER = 36
 CHUNK = 65536
+ARCHIVE_OVERHEAD = 16 * 1024**2
 
 
 class ArchiveLimit(ValueError):
@@ -56,12 +61,17 @@ def key(password, salt):
     return Scrypt(salt=salt, length=32, n=2**16, r=8, p=2).derive(password.encode('utf-8'))
 
 
-def encrypt(source, destination, password, limit):
+def open_at(directory, name, mode):
+    def opener(path, flags):
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    return open(name, mode, opener=opener)
+
+
+def encrypt(source, destination, password, limit, directory=None):
     header = MAGIC + secrets.token_bytes(16) + secrets.token_bytes(12)
     ctx = Cipher(algorithms.AES(key(password, header[8:24])), modes.GCM(header[24:])).encryptor()
     ctx.authenticate_additional_data(header)
-    with open(source, 'rb') as src, open(destination, 'xb') as out:
-        os.chmod(destination, 0o600)
+    with open_at(directory, source, 'rb') as src, open_at(directory, destination, 'xb') as out:
         out.write(header)
         while block := src.read(CHUNK):
             out.write(ctx.update(block))
@@ -78,7 +88,7 @@ def decrypt(source, destination, password, limit):
         size = os.fstat(src.fileno()).st_size
         if size < HEADER + 16:
             raise ArchiveFormat('format')
-        if size > limit + 16 * 1024 * 1024:
+        if size > limit + ARCHIVE_OVERHEAD:
             raise ArchiveLimit('size')
         header = src.read(HEADER)
         if header[:8] != MAGIC:
@@ -163,48 +173,86 @@ def unpack_into_empty_directory(archive, password, destination, limit):
         raise ValueError('timestamp')
     if manifest.get('format') != 1 or set(manifest['files']) != seen - {'manifest.json'}:
         raise ValueError('manifest')
+    db_name = 'db/manager.sqlite3'
     for name, meta in manifest['files'].items():
         path = destination / name
         if path.stat().st_size != meta['size'] or digest(path) != meta['sha256']:
             raise ValueError('digest')
-    db = destination / 'db/manager.sqlite3'
-    con = sqlite3.connect(f'{db.as_uri()}?mode=ro', uri=True)
-    try:
+    expected, counts = snapshot_versions(destination / db_name)
+    versions = dict(manifest['files'])
+    del versions[db_name]
+    if versions != expected:
+        raise ValueError('manifest files')
+    return {**counts, 'created_at': stamp}
+
+
+def strip_snapshot_statistics(db):
+    # Only modify the private copy, after recognizing every schema object.
+    with closing(sqlite3.connect(db)) as con:
+        con.execute('PRAGMA trusted_schema=OFF')
+        statistics = validate_schema(con)
+        if statistics:
+            con.execute('PRAGMA journal_mode=DELETE')
+            with con:
+                for table in statistics:
+                    con.execute(f'DROP TABLE {table}')
+
+
+def snapshot_versions(db, *, allow_statistics=True):
+    """Derive the complete version manifest from the standalone database image."""
+    with closing(sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro&immutable=1', uri=True)) as con:
         con.execute('PRAGMA trusted_schema=OFF')
         try:
-            validate_schema(con)
+            validate_schema(con, allow_statistics=allow_statistics)
         except ValueError:
             raise SchemaMismatch('schema') from None
         if con.execute('PRAGMA user_version').fetchone()[0] != 2:
             raise SchemaMismatch('schema')
         if con.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or con.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('database')
-        configs = con.execute('SELECT id,token,status,version,size,sha256,enabled FROM configs').fetchall()
-        versions = con.execute('SELECT config_id,version,size,sha256 FROM versions').fetchall()
-        if con.execute('SELECT COUNT(*) FROM operations').fetchone()[0] or any(r[2] != 'ready' for r in configs):
+        if con.execute('SELECT 1 FROM operations LIMIT 1').fetchone():
             raise ValueError('pending')
-        expected = {'db/manager.sqlite3'}
+        files = {}
+        latest = {}
+        for cid, version, size, sha in con.execute('SELECT config_id,version,size,sha256 FROM versions ORDER BY config_id,version'):
+            if type(version) is not int or version < 1 or type(size) is not int or size < 0 or not HASH.fullmatch(sha):
+                raise ValueError('version')
+            files[f'private/{cid}/versions/{version}.yaml'] = {'size': size, 'sha256': sha}
+            latest[cid] = (version, size, sha)
+        configs = con.execute('SELECT id,token,status,version,size,sha256,enabled FROM configs')
         tokens = set()
-        for cid, token, _, current, size, sha, enabled in configs:
-            if str(uuid.UUID(cid)) != cid or len(token) != 64 or any(c not in '0123456789abcdef' for c in token) or token in tokens or enabled not in (0, 1):
+        for cid, token, status, current, size, sha, enabled in configs:
+            if status != 'ready' or str(uuid.UUID(cid)) != cid or not HASH.fullmatch(token) or token in tokens or enabled not in (0, 1):
                 raise ValueError('config')
             tokens.add(token)
-            if (cid, current, size, sha) not in versions or current != max(v[1] for v in versions if v[0] == cid):
+            if latest.get(cid) != (current, size, sha):
                 raise ValueError('current')
-        for cid, version, size, sha in versions:
-            name = f'private/{cid}/versions/{version}.yaml'
-            if manifest['files'].get(name) != {'size': size, 'sha256': sha}:
-                raise ValueError('version')
-            expected.add(name)
-        if expected != set(manifest['files']):
-            raise ValueError('files')
-    finally:
-        con.close()
-    return {'configs': len(configs), 'versions': len(versions), 'created_at': manifest['created_at']}
+    return files, {'configs': len(tokens), 'versions': len(files)}
+
+
+class HashingReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.sha256 = hashlib.sha256()
+
+    def read(self, size):
+        block = self.stream.read(size)
+        self.sha256.update(block)
+        return block
 
 
 def archive_identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def recoverable_archive(row):
+    return (row['status'] == 'failed' and row['error_code'] in {'archive_missing', 'archive_corrupt'}
+            and type(row['size']) is int and row['size'] >= HEADER + 16
+            and isinstance(row['sha256'], str) and HASH.fullmatch(row['sha256']) is not None)
+
+
+def archive_bytes(files):
+    return sum(info.st_size for info in files.values() if stat.S_ISREG(info.st_mode))
 
 
 class ArchiveVerification:
@@ -235,24 +283,94 @@ class ArchiveVerification:
 class Backups:
     def __init__(self, store):
         self.store = store
-        self.root = store.root / 'backups'
-        if self.root.is_symlink():
-            raise ValueError('backup directory')
-        self.root.mkdir(mode=0o700, exist_ok=True)
-        self.root.chmod(0o700)
+        self.storage = BackupStorage(store.root)
+        self.root = self.storage.root
         self.gate = threading.Lock()
         self.stopping = threading.Event()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         with store.db.connect() as con:
-            con.execute("UPDATE backup_jobs SET status='failed',error_code='interrupted' WHERE status NOT IN ('ready','failed')")
+            self._interrupted_jobs = con.execute("SELECT id FROM backup_jobs WHERE status NOT IN ('ready','failed')").fetchall()
         self.archive_lock = threading.RLock()
         self.archive_checks = defaultdict(ArchiveVerification)
-        for path in self.root.iterdir():
-            if path.is_symlink():
-                path.unlink()
-            elif path.name.startswith('.work-') and path.is_dir():
-                shutil.rmtree(path)
-        self.list()
+        self._startup_cleanup_pending = True
+        self._active_job = None
+        try:
+            self.list()
+        except ArchiveDirectoryUnavailable:
+            logging.getLogger('mcm.storage').warning("backup_directory_unavailable")
+
+    @contextmanager
+    def _archive_directory(self):
+        # Callers hold archive_lock. A temporarily absent mount can return after startup.
+        with ExitStack() as stack:
+            try:
+                if self.storage.identity is None:
+                    with self.store.db.connect() as con:
+                        self.storage.bind(con)
+                directory = stack.enter_context(open_directory(self.root))
+            except OSError:
+                self._startup_cleanup_pending = True
+                raise ArchiveDirectoryUnavailable() from None
+            self._verify_volume(directory)
+            if self._startup_cleanup_pending:
+                try:
+                    os.fchmod(directory, 0o700)
+                    self._clean_interrupted_work(directory)
+                except OSError:
+                    raise ArchiveDirectoryUnavailable() from None
+                self._startup_cleanup_pending = False
+            yield directory
+            self._verify_volume(directory)
+
+    def _verify_volume(self, directory):
+        try:
+            self.storage.verify(directory)
+        except ArchiveDirectoryUnavailable:
+            self._startup_cleanup_pending = True
+            raise
+        except OSError:
+            self._startup_cleanup_pending = True
+            raise ArchiveDirectoryUnavailable() from None
+
+    def _clean_interrupted_work(self, directory):
+        for name in os.listdir(directory):
+            try:
+                mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode):
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=directory)
+            elif name.startswith('.work-') and stat.S_ISDIR(mode):
+                ident = name.removeprefix('.work-')
+                if ident == self._active_job:
+                    continue
+                try:
+                    self._remove_work(directory, ident)
+                except OSError:
+                    # A registered job can be deleted again after its permissions are repaired.
+                    with self.store.db.connect() as con:
+                        if not con.execute('SELECT 1 FROM backup_jobs WHERE id=?', (ident,)).fetchone():
+                            raise
+                    logging.getLogger('mcm.storage').warning("backup_work_cleanup_failed job_id=%s", ident)
+        if self._interrupted_jobs:
+            with self.store.db.connect() as con:
+                con.executemany("UPDATE backup_jobs SET status='failed',error_code='interrupted' "
+                                "WHERE id=? AND status NOT IN ('ready','failed')", self._interrupted_jobs)
+                self._verify_volume(directory)
+            self._interrupted_jobs.clear()
+
+    @staticmethod
+    def _remove_work(directory, ident):
+        name = '.work-' + ident
+        try:
+            mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(mode):
+            shutil.rmtree(name, dir_fd=directory)
+        else:
+            os.unlink(name, dir_fd=directory)
 
     @staticmethod
     def check_size(size, limit):
@@ -263,42 +381,48 @@ class Backups:
         self.stopping.set()
         self.pool.shutdown(wait=True)
 
-    def archives(self):
-        return [p for p in self.root.glob('*.mcmbackup') if not p.is_symlink() and p.is_file()]
-
     @staticmethod
     def unregistered_id(path):
         return 'file-' + hashlib.sha256(os.fsencode(path.name)).hexdigest()
 
-    def archive_stats(self):
-        # Both quota accounting and listing use one locked view of the files.
-        with self.archive_lock:
-            files = {}
-            for path in self.archives():
-                try:
-                    files[path.name] = path.stat()
-                except FileNotFoundError:
-                    continue
-            return files
+    @staticmethod
+    def archive_stats(directory):
+        # A partial scan must never drive quota accounting or a terminal job update.
+        files = {}
+        try:
+            os.stat('.', dir_fd=directory)
+            for name in os.listdir(directory):
+                if name.endswith('.mcmbackup'):
+                    with suppress(FileNotFoundError):
+                        files[name] = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except OSError:
+            raise ArchiveDirectoryUnavailable() from None
+        return files
 
     def list(self):
-        with self.archive_lock, self.store.db.connect() as con:
-            files = self.archive_stats()
-            used = sum(info.st_size for info in files.values())
+        with self.archive_lock, self.store.db.connect() as con, self._archive_directory() as directory:
+            files = self.archive_stats(directory)
+            used = archive_bytes(files)
             items = [dict(r) for r in con.execute('SELECT * FROM backup_jobs ORDER BY created_at DESC')]
             for item in items:
                 info = files.pop(item['id'] + '.mcmbackup', None)
                 if item['status'] != 'ready':
+                    if (recoverable_archive(item) and info is not None and stat.S_ISREG(info.st_mode)
+                            and info.st_size == item['size']):
+                        item['can_reverify'] = True
                     continue
                 code = None
                 if info is None:
                     code = 'archive_missing'
-                elif info.st_size != item['size']:
+                elif not stat.S_ISREG(info.st_mode) or info.st_size != item['size']:
                     code = 'archive_corrupt'
                 if code:
                     con.execute("UPDATE backup_jobs SET status='failed', error_code=? WHERE id=?", (code, item['id']))
                     item.update(status='failed', error_code=code)
+                    self.archive_checks.pop(item['id'], None)
             for name, info in files.items():
+                if not stat.S_ISREG(info.st_mode):
+                    continue
                 items.append({'id': self.unregistered_id(self.root / name), 'filename': name, 'status': 'unregistered',
                               'created_at': datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
                               'size': info.st_size, 'sha256': None, 'error_code': None})
@@ -312,9 +436,11 @@ class Backups:
             raise AppError(404, '备份不存在')
         return dict(row)
 
-    def update(self, ident, state, **values):
+    def update(self, ident, state, *, volume=None, **values):
         with self.store.db.connect() as con:
             con.execute('UPDATE backup_jobs SET status=?' + ''.join(f', {k}=?' for k in values) + ' WHERE id=?', (state, *values.values(), ident))
+            if volume is not None:
+                self._verify_volume(volume)
 
     def create(self, password):
         self.store._writable()
@@ -339,7 +465,7 @@ class Backups:
         if not self.gate.acquire(blocking=False):
             raise AppError(429, '已有备份任务正在执行')
         try:
-            with self.store.db.connect() as con:
+            with self.store.db.connect() as con, self.archive_lock, self._archive_directory():
                 job = dict(con.execute(
                     "INSERT INTO backup_jobs(id,status,created_at) VALUES (?,'queued',?) RETURNING *",
                     (ident, now()),
@@ -355,74 +481,144 @@ class Backups:
 
     def run(self, ident, password):
         """Return the failure code if the terminal status still needs to be persisted."""
-        work = self.root / ('.work-' + ident)
-        output = self.root / (ident + '.mcmbackup')
-        try:
-            work.mkdir(mode=0o700)
-            snapshot = work / 'snapshot'
-            snapshot.mkdir(mode=0o700)
-            self.update(ident, 'snapshotting')
-            self.store.snapshotting = True
+        work_name = '.work-' + ident
+        archive_name = ident + '.mcmbackup'
+        volume = workspace = None
+        published = False
+        with ExitStack() as pins:
             try:
-                with self.store.lock:
-                    self.store._writable()
-                    with self.store.db.connect() as con:
-                        rows = con.execute('SELECT * FROM versions').fetchall()
-                        total = sum(r['size'] for r in rows) + self.store.db.path.stat().st_size
-                        used = sum(info.st_size for info in self.archive_stats().values())
-                        limit = self.store.settings.backup_max_bytes
-                        quota = self.store.settings.backup_quota_bytes - used
-                        if len(rows) > 50000 or tar_bytes([self.store.db.path.stat().st_size, *(r['size'] for r in rows)]) > limit:
-                            raise ArchiveLimit('size')
-                        if shutil.disk_usage(self.root).free < total * 3 + 16 * 1024**2:
-                            raise BackupFailure('disk_space')
-                        (snapshot / 'db').mkdir(mode=0o700)
-                        target = sqlite3.connect(snapshot / 'db/manager.sqlite3')
+                with self.archive_lock, self._archive_directory() as directory:
+                    volume = os.dup(directory)
+                    pins.callback(os.close, volume)
+                    os.mkdir(work_name, mode=0o700, dir_fd=volume)
+                    workspace = pins.enter_context(open_directory(work_name, volume))
+                    self._active_job = ident
+                self.update(ident, 'snapshotting')
+                with tempfile.NamedTemporaryFile(dir=self.store.incoming, prefix='backup-db-') as temp:
+                    db = Path(temp.name)
+                    self.store.snapshotting = True
+                    try:
+                        with self.store.lock:
+                            self.store._writable()
+                            quota = self._snapshot(volume, workspace, db)
+                    finally:
+                        self.store.snapshotting = False
+                    self.update(ident, 'encrypting')
+                    strip_snapshot_statistics(db)
+                    before = os.fstat(temp.fileno())
+                    files, _ = snapshot_versions(db, allow_statistics=False)
+                    with open_at(workspace, 'snapshot/db/manager.sqlite3', 'xb') as dest:
+                        reader = HashingReader(temp)
+                        shutil.copyfileobj(reader, dest, CHUNK)
+                    if archive_identity(before) != archive_identity(db.stat()):
+                        raise ValueError('database snapshot changed')
+                    files['db/manager.sqlite3'] = {'size': before.st_size, 'sha256': reader.sha256.hexdigest()}
+                self._pack_snapshot(workspace, files)
+                encrypt('archive.tar.gz', 'encrypted', password, quota, workspace)
+                with open_at(workspace, 'encrypted', 'rb') as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                    self.check_size(size, self.store.settings.backup_max_bytes + ARCHIVE_OVERHEAD)
+                    sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+                with self.archive_lock:
+                    self._verify_volume(volume)
+                    os.replace('encrypted', archive_name, src_dir_fd=workspace, dst_dir_fd=volume)
+                    published = True
+                    os.fsync(volume)
+                    self._verify_volume(volume)
+                    self.update(ident, 'ready', volume=volume, size=size, sha256=sha)
+            except Exception as exc:
+                code = 'storage_error'
+                if isinstance(exc, BackupFailure):
+                    code = exc.code
+                elif isinstance(exc, ArchiveLimit):
+                    code = 'too_large'
+                elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                    code = 'disk_space'
+                with self.archive_lock:
+                    if published:
                         try:
-                            page_size = con.execute("PRAGMA page_size").fetchone()[0]
-                            con.backup(target, pages=256, progress=lambda status, remaining, pages: self.check_size(pages * page_size, limit))
-                        finally:
-                            target.close()
-                        (snapshot / 'db/manager.sqlite3').chmod(0o600)
-                        for row in rows:
-                            source, _ = self.store.historical(row['config_id'], row['version'])
-                            dest = snapshot / source.relative_to(self.store.root)
-                            atomic_copy(source, dest)
+                            self._verify_volume(volume)
+                            os.unlink(archive_name, dir_fd=volume)
+                            os.fsync(volume)
+                        except (OSError, ArchiveDirectoryUnavailable):
+                            logging.getLogger('mcm.storage').warning("backup_cleanup_failed job_id=%s", ident)
+                    try:
+                        self.update(ident, 'failed', error_code=code)
+                    except sqlite3.Error:
+                        return code
             finally:
-                self.store.snapshotting = False
-            self.update(ident, 'encrypting')
-            files = {p.relative_to(snapshot).as_posix(): {'size': p.stat().st_size, 'sha256': digest(p)} for p in snapshot.rglob('*') if p.is_file()}
-            manifest = {'format': 1, 'created_at': now(), 'files': files}
-            (snapshot / 'manifest.json').write_text(json.dumps(manifest))
-            self.check_size(tar_bytes(p.stat().st_size for p in snapshot.rglob('*') if p.is_file()), limit)
-            archive = work / 'archive.tar.gz'
-            with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT) as tar:
-                for name in [*files, 'manifest.json']:
-                    tar.add(snapshot / name, arcname=name, recursive=False)
-            encrypted = work / 'encrypted'
-            encrypt(archive, encrypted, password, quota)
-            sha, size = digest(encrypted), encrypted.stat().st_size
+                password = None
+                with self.archive_lock:
+                    self._active_job = None
+                    if workspace is not None:
+                        try:
+                            self._verify_volume(volume)
+                            entry = os.stat(work_name, dir_fd=volume, follow_symlinks=False)
+                            if os.path.samestat(entry, os.fstat(workspace)):
+                                self._remove_work(volume, ident)
+                                os.fsync(volume)
+                        except FileNotFoundError:
+                            self._startup_cleanup_pending = True
+                        except (OSError, ArchiveDirectoryUnavailable):
+                            self._startup_cleanup_pending = True
+                            logging.getLogger('mcm.storage').warning("backup_work_cleanup_failed job_id=%s", ident)
+
+    def _snapshot(self, volume, workspace, db):
+        with self.store.db.connect() as con:
+            rows = con.execute('SELECT * FROM versions ORDER BY config_id,version').fetchall()
+            sizes = [self.store.db.path.stat().st_size, *(row['size'] for row in rows)]
+            limit = self.store.settings.backup_max_bytes
+            if len(rows) > 50000 or tar_bytes(sizes) > limit:
+                raise ArchiveLimit('size')
             with self.archive_lock:
-                os.replace(encrypted, output)
-                sync_dir(self.root)
-                self.update(ident, 'ready', size=size, sha256=sha)
-        except Exception as exc:
-            code = 'storage_error'
-            if isinstance(exc, BackupFailure):
-                code = exc.code
-            elif isinstance(exc, ArchiveLimit):
-                code = 'too_large'
-            elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
-                code = 'disk_space'
-            with self.archive_lock:
-                output.unlink(missing_ok=True)
-                try:
-                    self.update(ident, 'failed', error_code=code)
-                except sqlite3.Error:
-                    return code
-        finally:
-            password = None
-            shutil.rmtree(work, ignore_errors=True)
+                self._verify_volume(volume)
+                used = archive_bytes(self.archive_stats(volume))
+            if shutil.disk_usage(volume).free < sum(sizes) * 3 + 16 * 1024**2:
+                raise BackupFailure('disk_space')
+            for directory in ('snapshot', 'snapshot/db', 'snapshot/private'):
+                os.mkdir(directory, 0o700, dir_fd=workspace)
+            # sqlite3.backup requires a pathname. Keep that short-lived file beside
+            # the live private data; every write to removable media uses a pinned fd.
+            with closing(sqlite3.connect(db)) as target:
+                page_size = con.execute("PRAGMA page_size").fetchone()[0]
+                con.backup(target, pages=256, progress=lambda status, remaining, pages: self.check_size(pages * page_size, limit))
+            previous = None
+            for row in rows:
+                name = self.store._version_path(row['config_id'], row['version']).relative_to(self.store.root)
+                if row['config_id'] != previous:
+                    os.mkdir('snapshot/' + str(name.parent.parent), 0o700, dir_fd=workspace)
+                    os.mkdir('snapshot/' + str(name.parent), 0o700, dir_fd=workspace)
+                    previous = row['config_id']
+                self._copy_version(workspace, name, row)
+        return self.store.settings.backup_quota_bytes - used
+
+    def _copy_version(self, workspace, name, row):
+        with self.store._version_directory(row['config_id']) as directory, open_at(directory, name.name, 'rb') as src:
+            info = os.fstat(src.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != row['size']:
+                raise ValueError('version size')
+            with open_at(workspace, 'snapshot/' + str(name), 'xb') as dest:
+                tarfile.copyfileobj(src, dest, info.st_size, bufsize=CHUNK)
+
+    def _pack_snapshot(self, workspace, files):
+        manifest = json.dumps({'format': 1, 'created_at': now(), 'files': files}).encode()
+        if len(manifest) > 16 * 1024**2:
+            raise ArchiveLimit('manifest size')
+        self.check_size(tar_bytes([len(manifest), *(meta['size'] for meta in files.values())]), self.store.settings.backup_max_bytes)
+        with open_at(workspace, 'archive.tar.gz', 'xb') as output, tarfile.open(fileobj=output, mode='w:gz', format=tarfile.USTAR_FORMAT) as tar:
+            for name, meta in files.items():
+                with open_at(workspace, 'snapshot/' + name, 'rb') as src:
+                    info = tar.gettarinfo(fileobj=src, arcname=name)
+                    if not info.isreg() or info.size != meta['size']:
+                        raise ValueError('snapshot size')
+                    reader = HashingReader(src)
+                    tar.addfile(info, reader)
+                    if reader.sha256.hexdigest() != meta['sha256'] or src.read(1):
+                        raise ValueError('snapshot digest')
+            info = tarfile.TarInfo('manifest.json')
+            info.size = len(manifest)
+            info.mode = 0o600
+            tar.addfile(info, io.BytesIO(manifest))
 
     def _retry_failure(self, ident, code):
         # Retry only the terminal DB write, outside both storage locks.
@@ -437,57 +633,94 @@ class Backups:
 
     @contextmanager
     def download(self, ident):
+        with ExitStack() as stack:
+            try:
+                result = self._verified_download(ident, stack)
+            except OSError:
+                raise AppError(503, '备份暂时无法读取，请检查目录权限和磁盘后重试') from None
+            yield result
+
+    def _verified_download(self, ident, stack):
+        name = ident + '.mcmbackup'
         with self.archive_lock:
             row = self.get(ident)
-            if row['status'] != 'ready':
-                raise AppError(409, '备份不可下载')
-            path = self.root / (ident + '.mcmbackup')
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except FileNotFoundError:
-                self.update(ident, 'failed', error_code='archive_missing')
-                raise AppError(409, '备份归档缺失') from None
-            except OSError as exc:
-                if exc.errno != errno.ELOOP:
-                    raise
-                self.update(ident, 'failed', error_code='archive_corrupt')
-                raise AppError(409, '备份归档异常') from None
+            with self._archive_directory() as directory:
+                volume = os.dup(directory)
+                stack.callback(os.close, volume)
+                reverify = recoverable_archive(row)
+                if row['status'] != 'ready' and not reverify:
+                    raise AppError(409, '备份不可下载')
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                    stack.callback(os.close, fd)
+                except FileNotFoundError:
+                    self._verify_volume(volume)
+                    self.update(ident, 'failed', volume=volume, error_code='archive_missing')
+                    self.archive_checks.pop(ident, None)
+                    raise AppError(409, '备份归档缺失') from None
+                except OSError as exc:
+                    if exc.errno not in {errno.ELOOP, errno.ENXIO}:
+                        raise
+                    self._verify_volume(volume)
+                    self.update(ident, 'failed', volume=volume, error_code='archive_corrupt')
+                    raise AppError(409, '备份归档异常') from None
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size != row['size']:
-                os.close(fd)
-                self.update(ident, 'failed', error_code='archive_corrupt')
-                raise AppError(409, '备份完整性校验失败')
-            archive = os.fdopen(fd, 'rb')
+                self._finish_archive_check(volume, row, info, matches=False)
+            archive = stack.enter_context(os.fdopen(fd, 'rb', closefd=False))
             check = self.archive_checks[ident]
         # Verify and serve the open inode. Lists and deletions can proceed during hashing.
-        with archive:
-            if not check.matches(archive, row['sha256']):
-                with self.archive_lock:
-                    try:
-                        same_file = archive_identity(path.lstat()) == archive_identity(info)
-                    except FileNotFoundError:
-                        same_file = False
-                    if same_file:
-                        self.update(ident, 'failed', error_code='archive_corrupt')
+        matches = check.matches(archive, row['sha256'])
+        self._verify_volume(volume)
+        if reverify or not matches:
+            self._finish_archive_check(volume, row, info, matches)
+        archive.seek(0)
+        return archive, row
+
+    def _finish_archive_check(self, volume, row, info, matches):
+        ident = row['id']
+        with self.archive_lock:
+            latest = self.get(ident)
+            self._verify_volume(volume)
+            try:
+                current = os.stat(ident + '.mcmbackup', dir_fd=volume, follow_symlinks=False)
+            except FileNotFoundError:
+                raise AppError(409, '备份归档已移除，请刷新列表') from None
+            if (archive_identity(current) != archive_identity(info) or latest['size'] != row['size']
+                    or latest['sha256'] != row['sha256']
+                    or (latest['status'] != 'ready' and not recoverable_archive(latest))):
+                raise AppError(409, '备份在校验期间发生变化，请刷新后重试')
+            if not matches:
+                self.update(ident, 'failed', volume=volume, error_code='archive_corrupt')
                 raise AppError(409, '备份完整性校验失败')
-            archive.seek(0)
-            yield archive, row
+            if latest['status'] != 'ready':
+                self.update(ident, 'ready', volume=volume, error_code=None)
+            row.update(status='ready', error_code=None)
 
     def delete(self, ident):
-        with self.archive_lock, self.store.db.connect() as con:
+        with self.archive_lock, self.store.db.connect() as con, self._archive_directory() as directory:
             if ident.startswith('file-'):
-                for path in self.archives():
+                for name, info in self.archive_stats(directory).items():
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    path = self.root / name
                     if self.unregistered_id(path) == ident and not con.execute(
                         'SELECT 1 FROM backup_jobs WHERE id=?', (path.stem,)
                     ).fetchone():
-                        path.unlink()
-                        sync_dir(self.root)
+                        os.unlink(name, dir_fd=directory)
+                        os.fsync(directory)
                         return
                 raise AppError(404, '未登记的备份不存在')
             row = self.get(ident)
             if row['status'] not in {'ready', 'failed'}:
                 raise AppError(409, '任务进行中，不能删除')
-            (self.root / (str(uuid.UUID(ident)) + '.mcmbackup')).unlink(missing_ok=True)
-            sync_dir(self.root)
+            ident = str(uuid.UUID(ident))
+            try:
+                self._remove_work(directory, ident)
+                with suppress(FileNotFoundError):
+                    os.unlink(ident + '.mcmbackup', dir_fd=directory)
+                os.fsync(directory)
+            except OSError:
+                raise AppError(503, '备份文件清理未完成，请检查目录权限和磁盘后重新删除') from None
             con.execute('DELETE FROM backup_jobs WHERE id=?', (ident,))
             self.archive_checks.pop(ident, None)

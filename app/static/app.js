@@ -48,7 +48,7 @@ async function api(path, options = {}, retryCsrf = true) {
     error.current = body.current;
     throw error;
   }
-  if (options.method && options.method !== "GET" && !path.endsWith("/subscription-link")) changes?.postMessage("refresh");
+  if (options.method && !["GET", "HEAD"].includes(options.method) && !path.endsWith("/subscription-link")) changes?.postMessage("refresh");
   return response;
 }
 function bytes(size) { return size < 1024 ? `${size} B` : size < 1048576 ? `${(size / 1024).toFixed(1)} KiB` : `${(size / 1048576).toFixed(2)} MiB`; }
@@ -560,36 +560,71 @@ async function refreshHistory(session) {
   }
 }
 let backupGeneration = 0;
-const backupDeleteErrors = new Map();
+const backupActionErrors = new Map();
 const backupLabels = {queued:"等待处理",snapshotting:"创建快照",encrypting:"加密中",ready:"已完成",failed:"创建失败",unregistered:"未登记的备份文件"};
 const backupReasons = {quota_exceeded:"超出备份配额，请删除旧备份",too_large:"超过单次备份上限",disk_space:"磁盘空间不足",storage_error:"存储读写失败",interrupted:"任务已中断",archive_missing:"归档缺失",archive_corrupt:"归档校验失败"};
 function backupRow(item) {
   const row = document.createElement("article"); row.className = "history-row";
-  const text = document.createElement("p"); text.textContent = `${new Date(item.created_at).toLocaleString()} · ${backupLabels[item.status]} · ${bytes(item.size)}${item.sha256 ? `\nSHA-256：${item.sha256}` : ""}`; row.append(text);
-  if (item.error_code || item.filename) text.append(" · ", item.filename || backupReasons[item.error_code] || "请检查存储");
-  if (item.status === "ready") { const a = document.createElement("a"); a.textContent = "下载加密备份"; a.href = `/api/backups/${item.id}/download`; a.download = ""; row.append(a); }
+  const label = item.can_reverify ? "已找到归档，待校验" : backupLabels[item.status];
+  const text = document.createElement("p"); text.textContent = `${new Date(item.created_at).toLocaleString()} · ${label} · ${bytes(item.size)}${item.sha256 ? `\nSHA-256：${item.sha256}` : ""}`; row.append(text);
+  if (!item.can_reverify && (item.error_code || item.filename)) text.append(" · ", item.filename || backupReasons[item.error_code] || "请检查存储");
   if (["ready","failed","unregistered"].includes(item.status)) {
     const button = document.createElement("button");
     button.textContent = "删除";
     const feedback = document.createElement("p");
-    feedback.id = `backup-delete-error-${item.id}`;
-    if (backupDeleteErrors.has(item.id)) feedback.textContent = backupDeleteErrors.get(item.id);
+    feedback.id = `backup-action-error-${item.id}`;
+    if (backupActionErrors.has(item.id)) feedback.textContent = backupActionErrors.get(item.id);
     else feedback.setAttribute("role", "alert");
+    function reportError(message) {
+      const current = document.getElementById(feedback.id);
+      if (current) {
+        backupActionErrors.set(item.id, message);
+        current.textContent = message;
+        current.scrollIntoView({block: "nearest"});
+      }
+    }
+    if (item.status === "ready" || item.can_reverify) {
+      const link = document.createElement("a");
+      link.href = `/api/backups/${item.id}/download`;
+      link.download = "";
+      link.textContent = item.can_reverify ? "校验并下载" : "下载加密备份";
+      if (item.can_reverify) link.onclick = async event => {
+        event.preventDefault();
+        if (link.getAttribute("aria-busy") === "true") return;
+        link.setAttribute("aria-busy", "true");
+        link.textContent = "正在校验…";
+        backupActionErrors.delete(item.id);
+        feedback.textContent = "";
+        feedback.setAttribute("role", "alert");
+        try {
+          await api(link.href, {method: "HEAD"});
+          const download = document.createElement("a");
+          download.href = link.href;
+          download.download = "";
+          download.click();
+          changes?.postMessage("refresh");
+        } catch (error) {
+          const messages = {404: "备份任务已删除，请刷新列表", 409: "归档缺失、已变化或校验失败，请核对文件后重试",
+            503: "归档暂时无法校验，请检查备份目录权限和磁盘后重试"};
+          reportError(messages[error.status] || error.message);
+        } finally {
+          link.removeAttribute("aria-busy");
+          link.textContent = "校验并下载";
+          await loadBackups();
+        }
+      };
+      row.append(link);
+    }
     button.onclick = async () => {
       if (!confirm("删除服务器上的这份备份？已下载的副本不受影响。")) return;
-      backupDeleteErrors.delete(item.id);
+      backupActionErrors.delete(item.id);
       feedback.textContent = "";
       feedback.setAttribute("role", "alert");
       try {
         await api(`/api/backups/${item.id}`, {method: "DELETE"});
         await loadBackups();
       } catch (error) {
-        const current = document.getElementById(feedback.id);
-        if (current) {
-          backupDeleteErrors.set(item.id, error.message);
-          current.textContent = error.message;
-          current.scrollIntoView({block: "nearest"});
-        }
+        reportError(error.message);
       }
     };
     row.append(button, feedback);
@@ -625,7 +660,7 @@ function renderBackups(items) {
   for (const [id, previous] of previousBackups) {
     if (!next.has(id)) {
       previous.row.remove();
-      backupDeleteErrors.delete(id);
+      backupActionErrors.delete(id);
     }
   }
   previousBackups = next;

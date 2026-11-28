@@ -20,7 +20,7 @@
 
 - 上传请求体上限为 `MAX_UPLOAD_MIB` 加 64 KiB，其他请求为 64 KiB。
 - 同一时间只处理一个上传，并发上传返回 429，并带 `Retry-After: 2`。
-- 备份快照阶段的写请求返回 503。列表、详情、订阅链接、当前及历史预览可并发读取；如读取的文件恰被清理，预览返回 503。
+- 备份快照阶段的写请求返回 503。列表、详情、订阅链接、当前及历史预览可并发读取。当前预览读文件失败时会核对版本号，若已更新则重读一次新版本，若配置已删除则返回 404。文件仍不可用或校验失败时返回 503。按版本号预览只读取指定版本。
 - 所有响应带 `Cache-Control: private, no-store` 和严格的 CSP；不提供 `/docs`、`/redoc` 交互文档。
 
 ## 管理端点
@@ -28,7 +28,7 @@
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
 | GET | `/api/csrf` | — | `{"csrf_token": "..."}` |
-| GET | `/api/status` | — | `ready`、`max_upload_bytes`、`history_versions`、`snapshotting` |
+| GET | `/api/status` | — | `ready`、`max_upload_bytes`、`history_versions`、`snapshotting`、`edge_revocation`（见下文） |
 | GET | `/api/configs` | — | 配置列表 |
 | POST | `/api/configs` | multipart：`file`（必填，`.yaml`/`.yml`），可选 `name`（≤100 字符，默认取去除空白的文件主名前 100 字符）、`description`（≤2000 字符） | 201，配置对象 |
 | GET | `/api/configs/{id}` | — | 配置对象 |
@@ -36,24 +36,30 @@
 | GET | `/api/configs/{id}/preview` | — | 当前版本原始内容，`text/plain` |
 | PUT | `/api/configs/{id}/content` | multipart 只接受 `file`；必填查询参数 `expected_current_version` 为正整数 | 新版本的配置对象，沿用原订阅 URL；传入版本与当前版本不符时返回 409；内容相同且当前私有文件完整时，先检查并修复已启用的公开副本，再返回 409、`code=unchanged`，不生成新版本 |
 | PATCH | `/api/configs/{id}` | JSON：必填 `expected_updated_at`，仅提交有改动的 `name`、`description` | 配置对象 |
-| POST | `/api/configs/{id}/enable` | 查询参数 `expected_updated_at` | 配置对象 |
+| POST | `/api/configs/{id}/enable` | 查询参数 `expected_updated_at` | 配置对象；当前私有文件缺失或损坏时返回 409、`code=current_invalid`，不提交修改 |
 | POST | `/api/configs/{id}/disable` | 查询参数 `expected_updated_at` | 配置对象 |
-| POST | `/api/configs/{id}/rotate-token` | 查询参数 `expected_updated_at` | 配置对象；通过链接接口领取新 URL |
+| POST | `/api/configs/{id}/rotate-token` | 查询参数 `expected_updated_at` | 配置对象；通过链接接口领取新 URL。已启用配置的当前私有文件缺失或损坏时返回 409、`code=current_invalid`，Token 保持不变 |
 | DELETE | `/api/configs/{id}` | 查询参数 `expected_updated_at` | 204，同时删除历史版本 |
 | GET | `/api/configs/{id}/versions` | — | 版本列表，新版本在前 |
 | GET | `/api/configs/{id}/versions/{version}/preview` | — | 该版本原始内容 |
 | POST | `/api/configs/{id}/versions/{version}/rollback` | JSON：`{"expected_current_version": 2}` | 配置对象；当前版本已变化或目标就是当前版本时返回 409；目标版本内容与当前版本相同且当前私有文件完整时返回 409、`code=unchanged` |
-| GET | `/api/backups` | — | `items`、`used_bytes`、`quota_bytes`、`max_bytes` |
-| POST | `/api/backups` | JSON：`{"password": "16–256 个字符的单行密码"}` | 202，备份任务对象 |
+| GET | `/api/backups` | — | `items`、`used_bytes`、`quota_bytes`、`max_bytes`。归档目录无法完整扫描时返回 503，已有任务保留上次状态 |
+| POST | `/api/backups` | JSON：`{"password": "16–256 个字符的单行密码"}` | 202，备份任务对象；绑定存储离线或不匹配时返回 503，保留原任务记录 |
 | GET | `/api/backups/{id}` | — | 备份任务对象 |
 | GET / HEAD | `/api/backups/{id}/download` | 可选 `Range`、`If-Range` | 完整文件 200，单段范围 206，无法满足范围 416；HEAD 仅返回响应头。归档未完成、缺失或 SHA-256 不符时返回 409 |
-| DELETE | `/api/backups/{id}` | — | 204；任务进行中时返回 409 |
+| DELETE | `/api/backups/{id}` | — | 204，已在核验过的原备份存储上清理归档和明文暂存；任务进行中返回 409，存储离线、标识不符或清理失败时返回 503 并保留记录供重试 |
 
 配置和备份任务的 `{id}` 为 UUID。未登记归档使用列表给出的 `file-…` ID，仅供手动删除。`{version}` 的范围为 1 到 2⁶³−1。不要把真实备份密码写进 shell 历史或脚本。备份 ID 不是下载凭据，下载同样需要登录。
 
 备份下载支持 `bytes=start-end`、`bytes=start-` 和 `bytes=-suffix`。首次下载先校验完整归档。同一管理进程内，GET、HEAD 和并发分段请求共享成功的校验结果；文件被替换、大小或时间戳改变，或管理端重启后会重新计算 SHA-256。成功响应带 `Accept-Ranges: bytes` 和由 SHA-256 构成的强 ETag。206 返回所选区间的 `Content-Range` 与长度；416 返回 `Content-Range: bytes */总长度`。多段请求或 `If-Range` 不匹配时返回完整文件。
 
-上传或回滚的内容与数据库摘要相同，但当前私有文件缺失或损坏时，会从经校验的相同字节修复保留的版本并生成新版本。仍在磁盘上的损坏条目先移入隔离区供检查。
+状态为 `failed`、错误码为 `archive_missing` 或 `archive_corrupt` 的任务，若原备份盘上有同名普通文件、实际大小与创建记录一致且原摘要有效，列表项会包含只读字段 `can_reverify: true`。GET、HEAD 或单段 Range 下载该任务时，服务检查完整文件的大小与 SHA-256，通过后将任务恢复为 `ready` 并清除错误码。完整性校验失败返回 409 并登记 `archive_corrupt`；临时读取故障返回 503，可恢复权限后重试。列表刷新只读取文件元数据。
+
+上传和回滚都先检查版本前置条件。若当前私有文件损坏且需要保留为历史，服务依次校验本次提交的内容、已启用配置的公开副本、同配置同摘要的历史版本。公开副本不可读时继续查找历史。找到大小和 SHA-256 均匹配的普通文件后，服务隔离损坏条目，修复旧版本并生成新版本。候选均缺失或不匹配时返回 409、`code=current_invalid`。若因权限或读取故障无法核验候选，提交前返回 503，可修正权限后直接重试或补传原文。若新版本已提交而发布失败，按待恢复提示修正权限并重启管理端。
+
+`HISTORY_VERSIONS=0` 时，补传匹配的原文也会先修复当前文件并保存损坏条目。若新版本写盘后、数据库提交前中断，重启可以继续使用已修复的原版本。上传不同内容时可直接更新，新版本提交后清理过期文件，过期的异常目录和符号链接移入隔离区。
+
+上传、回滚、启用和重置 Token 需要可安全打开的私有版本目录。目录缺失、类型或权限异常时返回 503，并提示检查挂载或离线恢复。目录正常的已停用配置即使当前文件损坏也可以重置 Token。
 
 ### 返回对象
 
@@ -73,7 +79,7 @@ API 错误返回 `detail`。文件名按解码后的字符数计，最长 255 �
 | 401 | 缺少或无效的 Access JWT |
 | 403 | Origin 或 CSRF 校验失败 |
 | 404 | 资源不存在 |
-| 409 | 名称冲突、版本已变化（`code=stale`）、内容与当前版本相同（`code=unchanged`）、任务状态不允许 |
+| 409 | 名称冲突、版本已变化（`code=stale`）、内容相同（`code=unchanged`）、启用或重置已启用配置的 Token 时当前文件损坏、更新时缺失应保留的原文（后两种为 `code=current_invalid`）、任务状态不允许 |
 | 413 | 超过大小限制 |
 | 422 | 参数或 YAML 校验失败 |
 | 428 | 仅缺少版本或修改时间前置条件。配置 ID 等字段同时不合法时返回 422 |
@@ -95,4 +101,4 @@ API 错误返回 `detail`。文件名按解码后的字符数计，最长 255 �
 GET|HEAD /s/<64 位小写十六进制 Token>/profile.yaml
 ```
 
-响应为原始 YAML 字节，带 `Cache-Control: private, no-store, max-age=0`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`，不返回 ETag，忽略条件请求和 Range 请求头，始终返回完整内容。其他路径、查询参数、编码变体和方法一律返回 404。停用、重置 Token 或删除后，旧路径同样返回 404。
+对有效订阅，普通 GET 返回 200 和完整的原始 YAML 字节，HEAD 返回对应的响应头。响应带 `Cache-Control: private, no-store, max-age=0`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`。Nginx 禁用 ETag、按修改时间返回的 304 和分段下载。带 `If-None-Match: *` 的请求返回 304 和空正文，`If-Unmodified-Since` 早于文件修改时间时返回 412。其他路径、查询参数、编码变体和方法一律返回 404。停用、重置 Token 或删除后，旧路径同样返回 404。

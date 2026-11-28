@@ -18,14 +18,16 @@ SQLite 只由管理容器访问，开启 WAL、FULL 同步、外键和 5 秒 bus
 
 发布先写同目录临时文件，`fsync` 后 `os.replace`，随后同步目录。数据库与文件系统不具备共同事务，因此先提交操作意图，再修改发布文件，最后标记完成。重置 Token 先撤销旧文件，再发布新文件；已撤销的旧 Token 不会在重启恢复中重新启用。删除先撤下发布文件，再删除私有文件及元数据。
 
-首次建库会写入 `data/db/.initialized`，旧部署在启动时补写。数据库缺失或版本为零且已有标记、私有配置、发布文件或备份时，启动会停止。保留整个数据目录，核实挂载并从加密备份恢复。有效数据库中的未知私有目录移入 `data/quarantine/`，运维人员可人工核查。运行期间修复当前文件时，仍存在的损坏条目也会移入隔离区，保留原有字节或符号链接。当前私有版本损坏仍会阻止管理端启动。
+首次建库会写入 `data/db/.initialized`，旧部署在启动时补写。数据库缺失或版本为零且已有标记、私有配置、发布文件或备份时，启动会停止。保留整个数据目录，核实挂载并从加密备份恢复。有效数据库中的未知私有目录移入 `data/quarantine/`，运维人员可人工核查。
 
-若启动日志提示“配置 <ID> 的当前版本 <N> 文件缺失或校验失败”，可按以下步骤修复这一份文件：
+运行期间，当前文件损坏会阻止启用配置和重置已启用配置的 Token。已停用配置仍可重置 Token。上传或回滚会先从提交的内容、已启用配置的公开副本、同配置的历史版本中寻找匹配的原文，修复应保留的旧版本。服务将被替换的损坏条目移入隔离区。若返回 `409 current_invalid` 并指出无法修复版本，请补传该版本原文或从备份恢复。503 提示“暂时无法读取修复副本”时，修正目录权限后直接重试。若提示“操作未完成”，新版本已提交，请修正发布目录权限后重启 admin，让它完成待发布操作。若提示私有版本目录异常，请核查挂载、目录类型和 UID 10001 的访问权限。
+
+启动日志提示当前版本缺失或校验失败时，可按以下步骤修复单个文件。旧版遗留的损坏历史也适用：若整库备份报告存储错误，在管理页的「历史版本」逐项预览可疑配置，记下完整性校验失败的配置 ID 和版本号。
 
 1. 停止 admin 并保存整个 `data` 目录的副本，保留 SQLite 的 WAL 文件和损坏文件供核查。
-2. 在部署目录以只读方式打开 `sqlite3 -readonly data/db/manager.sqlite3`，运行 `SELECT version, size, sha256 FROM versions WHERE config_id='<ID>' AND version=<N>;`，将占位符换成日志中的配置 ID 和版本号。
-3. 从保留的历史版本或已验证的加密备份中取回候选文件。用 `sha256sum` 和 `wc -c` 核对候选文件与上一步的摘要和字节数。只有完全匹配的原始文件才能用于单文件修复；找不到匹配文件时，使用完整备份恢复流程。
-4. 确认 `data/private/<ID>/versions` 及其父目录都是真实目录。将核对过的文件以 UID/GID `10001:10001`、权限 `0600` 写入该目录中的新临时文件，再重命名为 `<N>.yaml`。复核目标文件的 SHA-256，运行 `docker compose up -d --wait admin` 并检查健康状态。
+2. 在部署目录以只读方式打开 `sqlite3 -readonly data/db/manager.sqlite3`，运行 `SELECT version, size, sha256 FROM versions WHERE config_id='<ID>' AND version=<N>;`，将占位符换成已定位的配置 ID 和版本号。
+3. 从原始上传文件、同配置的完好副本或已验证的加密备份中取回候选普通文件。用 `sha256sum` 和 `wc -c` 核对候选文件与上一步的摘要和字节数。找不到完全匹配的原文时，使用完整备份恢复流程。
+4. 确认 `data/private/<ID>/versions` 及其父目录都是真实目录。把候选文件以 UID/GID `10001:10001`、权限 `0600` 写入该目录中的新临时文件。将原有损坏条目连同其内容移到受保护的位置，再将临时文件重命名为 `<N>.yaml`。复核目标文件的 SHA-256，运行 `docker compose up -d --wait admin`。预览该版本，再创建整库备份并运行离线校验。
 
 请勿手工换回旧的 `manager.sqlite3`。需要恢复旧状态时，使用加密备份恢复流程，它会更换全部订阅 Token。
 
@@ -48,23 +50,29 @@ docker compose ps
 
 ## 升级与回退
 
+独立备份盘必须在首次初始化及旧版升级前挂载。备份操作返回 503 并提示绑定或标识冲突时，核对原设备、容器挂载和两个存储标识，再刷新备份列表。只有首次迁移且无可验证归档、或绑定中断时，才需要停 admin 人工确认。详见[备份存储绑定步骤](backup-restore.md#首次绑定和备份盘离线)。
+
 升级前：
 
 1. 在管理页创建并下载一份加密备份，见 [备份与恢复](backup-restore.md)。
 2. 保留当前源代码、Compose 文件和镜像。每个版本使用自己的应用镜像标签（见 `compose.yaml` 中 admin 的 `image`），不要把不同版本覆盖成同一个标签，以便回退。
 3. 已有部署首次升级到默认项目名为 `yaml-config-manager` 的版本时，运行 `docker compose ls --all`，按部署目录核对现有项目的 `NAME`。在原部署目录的 `.env` 中将 `COMPOSE_PROJECT_NAME` 设为这个值，继续使用原目录和 `data` 挂载。这样下次 `up` 会更新原有容器，恢复脚本也会操作同一项目。
 
-升级：
+在旧服务在线时检查数据目录。若提示隔离记录含符号链接，将提示对应的整条隔离记录移到部署目录外、仅管理员可访问的位置，保留其中的文件和链接。若提示活动数据目录异常或遍历失败，先核查挂载、目录类型和权限，再重新执行检查。
 
 ```sh
-git fetch --tags
-git checkout v新版本
-sudo sh scripts/check-compose-project.sh
-docker compose build admin
-docker compose stop public admin
-sudo sh scripts/init-data.sh
-docker compose up -d --wait
-docker compose ps
+(
+  set -e
+  git fetch --tags
+  git checkout v新版本
+  sudo sh scripts/check-compose-project.sh
+  docker compose build admin
+  sudo sh scripts/init-data.sh --check
+  docker compose stop public admin
+  sudo sh scripts/init-data.sh
+  docker compose up -d --wait
+  docker compose ps
+)
 ```
 
 从 0.4.x 升级到 0.5.0 时，`init-data.sh` 创建与 `data/` 同级的 `published/` 和 `state/`。首次启动会从私有版本重建发布文件并清理旧 `data/published/`。迁移若遇到待完成的 Token 重置或删除，会先从两个发布目录撤下对应旧文件并落盘，再完成数据库操作。此时中断可直接重启 admin 续作。nginx 只挂载外部公开目录。升级前先用原版本完成仍在进行的恢复。

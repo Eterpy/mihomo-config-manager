@@ -42,7 +42,15 @@ MIGRATION_2 = (
 )
 
 
-def validate_schema(con):
+# These sqlite_schema rows are emitted by ANALYZE, including on builds
+# with SQLITE_ENABLE_STAT4. Match the full definition before allowing a row.
+STATISTICS = {
+    ('table', 'sqlite_stat1', 'sqlite_stat1', 'CREATE TABLE sqlite_stat1(tbl,idx,stat)'),
+    ('table', 'sqlite_stat4', 'sqlite_stat4', 'CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)'),
+}
+
+
+def validate_schema(con, *, allow_statistics=True):
     """Accept only the exact schema this release creates, including internal indexes.
 
     Never filter names with LIKE: '_' is a wildcard and can hide triggers.
@@ -53,8 +61,11 @@ def validate_schema(con):
         for sql in MIGRATION_2:
             expected.execute(sql)
         query = 'SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name'
-        if [tuple(r) for r in con.execute(query)] != expected.execute(query).fetchall():
+        actual = [tuple(r) for r in con.execute(query)]
+        stats = [r for r in actual if allow_statistics and r in STATISTICS]
+        if [r for r in actual if r not in stats] != expected.execute(query).fetchall():
             raise ValueError('schema')
+        return [r[1] for r in stats]
     finally:
         expected.close()
 

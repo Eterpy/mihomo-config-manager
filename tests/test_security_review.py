@@ -1,3 +1,4 @@
+import shutil
 import pytest
 import asyncio
 import jwt
@@ -78,11 +79,19 @@ def test_successful_revocations_survive_restart(settings, tmp_path):
         recovered.close()
 
 
-@pytest.mark.parametrize("version,missing,allowed", [
-    ("27.5.1", None, False), ("28.0.0", None, True), ("29.1.0", None, True), ("unknown", None, False),
-    ("29.1.0", "data/db", False), ("29.1.0", "data/private", False), ("29.1.0", "published", False),
+@pytest.mark.parametrize("version,missing,ss_result,error", [
+    ("27.5.1", None, "free", "需要 Docker Engine"),
+    ("28.0.0", None, "free", None),
+    ("29.1.0", None, "free", None),
+    ("unknown", None, "free", "无法确认"),
+    ("29.1.0", "data/db", "free", "缺少 data/db"),
+    ("29.1.0", "data/private", "free", "缺少 data/private"),
+    ("29.1.0", "published", "free", "缺少 published"),
+    ("29.1.0", None, "busy", "已被占用"),
+    ("29.1.0", None, "missing", "缺少 ss"),
+    ("29.1.0", None, "failed", "查询失败"),
 ])
-def test_preflight_requires_safe_loopback_engine(tmp_path, version, missing, allowed):
+def test_preflight_requires_safe_loopback_engine(tmp_path, version, missing, ss_result, error):
     original = Path(__file__).resolve().parents[1] / "scripts/preflight.sh"
     if not original.exists():
         pytest.skip("host deployment preflight tested outside container image")
@@ -102,9 +111,13 @@ def test_preflight_requires_safe_loopback_engine(tmp_path, version, missing, all
     docker.write_text('#!/bin/sh\ncase "$1" in version) echo "$TEST_ENGINE_VERSION";; esac\n')
     docker.chmod(0o755)
     ss = commands / "ss"
-    ss.write_text("#!/bin/sh\nexit 0\n")
-    ss.chmod(0o755)
-    result = subprocess.run(["sh", str(script)], env=dict(os.environ, PATH=f"{commands}:{os.environ['PATH']}", TEST_ENGINE_VERSION=version), capture_output=True)
-    assert (result.returncode == 0) == allowed
-    if missing:
-        assert f"缺少 {missing}" in result.stderr.decode()
+    if ss_result != 'missing':
+        ss.write_text("#!/bin/sh\n" + {'free': 'exit 0', 'busy': 'echo LISTEN', 'failed': 'exit 2'}[ss_result])
+        ss.chmod(0o755)
+    # Keep a host installation of ss out of the command search path.
+    for utility in ('sh', 'dirname'):
+        (commands / utility).symlink_to(shutil.which(utility))
+    result = subprocess.run(["sh", str(script)], env=dict(os.environ, PATH=str(commands), TEST_ENGINE_VERSION=version), capture_output=True)
+    assert (result.returncode == 0) == (error is None)
+    if error:
+        assert error in result.stderr.decode()

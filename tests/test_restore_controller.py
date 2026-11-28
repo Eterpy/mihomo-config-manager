@@ -49,7 +49,7 @@ case "$*" in
     "compose ps --all --quiet") if [ -f member ]; then echo other; fi;;
     "ps --no-trunc --quiet") if [ -f foreign ] && [ ! -f stopped ]; then echo other; fi;;
     "inspect --format "*) cat foreign;;
-    *"app.backup_cli prepare"*) mkdir -p .restore-work/data/db; echo test > .restore-work/data/.restore-proof; echo test-worker;;
+    *"app.backup_cli prepare"*) mkdir -p .restore-work/data/db; printf 'v3:%064d:%064d' 1 2 > .restore-work/data/.restore-proof; echo test-worker;;
     *"app.backup_cli verify"*) echo test-worker;;
     *) exit 0;;
 esac''',
@@ -144,6 +144,7 @@ def test_controller_resume_preserves_prior_old_directories(controller):
     (project / 'fail-down').touch()
     result = subprocess.run(command('restore'), input='RESTORE\n', env=env, capture_output=True, text=True)
     assert result.returncode != 0 and 'resume' in result.stderr
+    assert (project / '.restore-state').read_text().strip() == 'v3:prepared'
     old_dir = (project / '.restore-work/old-dir').read_text().strip()
     assert '--max-mib 2048' in (project / 'commands').read_text()
     (project / 'fail-down').unlink()
@@ -177,7 +178,7 @@ def test_resume_after_stop_needs_no_decryption_limit(controller, setting):
     assert result.returncode != 0 and 'resume' in result.stderr
     audit = project / 'commands'
     assert '--max-mib 4096' in audit.read_text() and 'compose down' in audit.read_text()
-    assert (project / '.restore-state').read_text().strip() == 'v2:installed'
+    assert (project / '.restore-state').read_text().strip() == 'v3:installed'
     (project / 'fail-guard').unlink()
     audit.write_text('')
     resumed = subprocess.run(command('resume'), env=env, check=True, capture_output=True, text=True)
@@ -350,6 +351,32 @@ def test_cleanup_failure_reports_plaintext(controller):
     assert 'rm -f test-worker' in (project / 'commands').read_text()
 
 
+@pytest.mark.parametrize('journal,proof', [
+    ('v3:', 'a' * 64),
+    ('v2:', 'v3:' + 'b' * 64 + ':' + 'a' * 64),
+    ('', 'x' * 64),
+    ('v3:', None),
+])
+@pytest.mark.parametrize('phase', ['prepared', 'started'])
+def test_mismatched_restore_proof_preserves_journal(controller, journal, proof, phase):
+    project, env, command = controller
+    work = project / '.restore-work'
+    (work / 'data').mkdir(parents=True)
+    (project / 'data').mkdir()
+    (work / 'old-dir').write_text('data.before-restore-20260101T000000Z')
+    if proof is not None:
+        (work / 'expected-proof').write_text(proof)
+        candidate = work / 'data' if phase == 'prepared' else project / 'data'
+        (candidate / '.restore-proof').write_text(proof)
+    state = project / '.restore-state'
+    state.write_text(journal + phase)
+    result = subprocess.run(command('resume'), env=env, capture_output=True, text=True)
+    assert result.returncode != 0 and '安装标识不匹配' in result.stderr
+    commands = (project / 'commands').read_text()
+    assert 'compose down' not in commands and 'compose up' not in commands
+    assert state.read_text() == journal + phase and (work / 'data').is_dir()
+
+
 def test_resume_started_admin_preserves_new_changes(controller, settings):
     from dataclasses import replace
     from app.services import Store
@@ -424,7 +451,7 @@ def test_resume_after_api_write_during_admin_start(controller, settings, keys, c
     shutil.copyfile(project / 'data/.restore-proof', work / 'expected-proof')
     (work / 'old-dir').write_text('data.before-restore-20260101T000000Z')
     journal = project / '.restore-state'
-    journal.write_text('v2:installed')
+    journal.write_text('v3:installed')
     os.mkfifo(project / 'wait-admin')
     env.update(GUARD_PYTHON=sys.executable, PYTHONPATH=str(Path.cwd()))
     restored = replace(settings, data_dir=project / 'data', published_dir=None, state_dir=None)
@@ -451,7 +478,7 @@ def test_resume_after_api_write_during_admin_start(controller, settings, keys, c
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
-    assert journal.read_text().strip() == 'v2:started'
+    assert journal.read_text().strip() == 'v3:started'
     (project / 'wait-admin').unlink()
     # A different installation must still be rejected at the writable boundary.
     marker = project / 'data/.restore-proof'

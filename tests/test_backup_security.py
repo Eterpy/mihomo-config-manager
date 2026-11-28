@@ -180,6 +180,9 @@ def test_resume_never_starts_containers_after_guard_failure(tmp_path, state):
     for directory in ['data/db', '.restore-work/data/db']:
         (project / directory).mkdir(parents=True)
         (project / directory / '.writer.lock').touch()
+    for parent in (project / '.restore-work/data', project / 'data'):
+        (parent / '.restore-proof').write_text('a' * 64)
+    (project / '.restore-work/expected-proof').write_text('a' * 64)
     binaries = tmp_path / 'bin'; binaries.mkdir()
     for name, body in {
         'id': '#!/bin/sh\necho 0\n',

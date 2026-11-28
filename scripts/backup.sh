@@ -20,7 +20,7 @@ flock -n 8 || { echo "已有恢复或校验命令运行。" >&2; exit 1; }
 [ ! -L .restore-work ] && [ ! -L .restore-state ] && [ ! -L data ] || exit 1
 image=yaml-config-manager-admin:0.5.0
 work="$project_dir/.restore-work"
-journal_prefix=v2:
+journal_prefix=v3:
 old_dir=
 owns_work=false
 worker_id=
@@ -149,8 +149,9 @@ fi
 [ -f .restore-state ] || exit 1
 state=$(cat .restore-state)
 case "$state" in
-    v2:*)
-        state=${state#v2:}
+    v3:*|v2:*)
+        journal_prefix=${state%%:*}:
+        state=${state#*:}
         [ ! -L "$work/old-dir" ] && [ -f "$work/old-dir" ] || { echo '缺少恢复目录记录。' >&2; exit 1; }
         old_dir=$(cat "$work/old-dir")
         case "$old_dir" in data.before-restore-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;; *) echo '恢复目录记录无效。' >&2; exit 1;; esac ;;
@@ -164,6 +165,23 @@ case "$state" in prepared|old_moved|installed|started) ;; *) echo '恢复记录�
 # Later states run after services stopped and data moved; admin startup reports
 # configuration errors there, and resume can be retried after fixing .env.
 if [ "$action" = resume ] && [ "$state" = prepared ] && [ -d data ]; then validate_settings; fi
+check_installation() {
+    reference="$work/expected-proof"
+    if [ "$journal_prefix" = v3: ]; then
+        pattern='v3:[0-9a-f]{64}:[0-9a-f]{64}'
+        length=132
+    else
+        pattern='[0-9a-f]{64}'
+        length=64
+    fi
+    [ ! -L "$reference" ] && [ -f "$reference" ] &&
+        [ "$(wc -c < "$reference")" -eq "$length" ] && LC_ALL=C grep -Exq "$pattern" "$reference" &&
+        [ ! -L "$1" ] && [ ! -L "$1/.restore-proof" ] && [ -f "$1/.restore-proof" ] &&
+        cmp -s "$1/.restore-proof" "$reference" || { echo '恢复安装标识不匹配。' >&2; exit 1; }
+}
+candidate=data
+if [ "$state" = prepared ] || { [ "$state" = old_moved ] && [ ! -d data ]; }; then candidate="$work/data"; fi
+check_installation "$candidate"
 if [ "$action" = restore ]; then sh scripts/check-compose-project.sh; fi
 if [ "$state" != started ]; then docker compose down; fi
 if [ "$state" = prepared ]; then
@@ -228,8 +246,7 @@ if [ "$state" != started ]; then
     # fingerprint must never be reapplied, even if compose up is interrupted.
     journal started
 fi
-[ -f data/.restore-proof ] && [ ! -L data/.restore-proof ] && [ -f "$work/expected-proof" ] &&
-    cmp -s data/.restore-proof "$work/expected-proof" || { echo '恢复安装标识不匹配。' >&2; exit 1; }
+check_installation data
 if ! docker compose up -d --wait admin; then
     docker compose stop admin public
     echo '管理端恢复失败，公开服务保持停止。修复后运行 resume。' >&2

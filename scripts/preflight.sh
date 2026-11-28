@@ -17,7 +17,11 @@ test -f .env || { echo '请先从 .env.example 创建 .env 并填写 Access 配�
 docker compose config --quiet
 sh scripts/check-compose-project.sh
 if command -v ss >/dev/null 2>&1; then
-    if ss -H -ltn '( sport = :18080 or sport = :18081 )' | read -r line; then
+    if ! listeners=$(ss -H -ltn '( sport = :18080 or sport = :18081 )'); then
+        echo 'ss 监听端口查询失败，请检查命令和权限。' >&2
+        exit 1
+    fi
+    if [ -n "$listeners" ]; then
         echo '18080 或 18081 已被占用；首次部署停止。升级现有项目请先核对 docker compose ps。' >&2
         exit 1
     fi

@@ -18,10 +18,10 @@ def token_fingerprint(con):
 
 def read_proof(path):
     path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != 64:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size not in (64, 132):
         raise ValueError('restore proof')
     value = path.read_text(encoding='ascii')
-    if not re.fullmatch('[0-9a-f]{64}', value):
+    if not re.fullmatch(r'(?:v3:[0-9a-f]{64}:)?[0-9a-f]{64}', value):
         raise ValueError('restore proof')
     return value
 
@@ -39,6 +39,7 @@ def verify_install(root, expected_proof, published, *, clear=False):
     expected = read_proof(expected_proof)
     if not hmac.compare_digest(read_proof(proof), expected):
         raise ValueError('restore identity')
+    fingerprint = expected.rsplit(':', 1)[-1]
     # Prepared database is checkpointed before installation. Never ignore a WAL.
     wal = database.with_name(database.name + '-wal')
     if wal.exists() and wal.stat().st_size:
@@ -47,7 +48,7 @@ def verify_install(root, expected_proof, published, *, clear=False):
     try:
         con.execute('PRAGMA trusted_schema=OFF')
         validate_schema(con)
-        if not hmac.compare_digest(expected, token_fingerprint(con)):
+        if not hmac.compare_digest(fingerprint, token_fingerprint(con)):
             raise ValueError('restore identity')
         if con.execute('SELECT COUNT(*) FROM operations').fetchone()[0]:
             raise ValueError('pending restore')
@@ -74,7 +75,7 @@ def verify_install(root, expected_proof, published, *, clear=False):
             os.close(fd)
     finally:
         con.close()
-    return expected
+    return fingerprint
 
 
 if __name__ == '__main__':

@@ -1,13 +1,28 @@
 """Run with python -m tests.browser_review in a Playwright Chromium environment."""
 from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import threading
 from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader
 from playwright.sync_api import expect, sync_playwright
 
 
-def check_page(page):
+class ArchiveFixture(BaseHTTPRequestHandler):
+    # Chromium's native download can bypass Playwright's page routes.
+    def do_GET(self):
+        if self.path != '/api/backups/job/download':
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Disposition', 'attachment; filename=fixture.mcmbackup')
+        self.end_headers()
+        self.wfile.write(b'fixture archive')
+
+
+def check_page(page, origin):
     app = Path(__file__).resolve().parents[1] / 'app'
     html = Environment(loader=FileSystemLoader(app / 'templates')).get_template('index.html').render(
         csrf_token='fixture', max_mib=1)
@@ -19,6 +34,7 @@ def check_page(page):
     jobs = [job]
     list_failures = 0
     backup_list_failures = 0
+    verification_status = 503
     status_failures = 0
     same_content = False
     held_backups = []
@@ -64,6 +80,12 @@ def check_page(page):
                 held_backups.append(route)
                 return
             return route.fulfill(json=dict(items=jobs, used_bytes=50, quota_bytes=100, max_bytes=100))
+        if path == '/api/backups/job/download':
+            if method == 'HEAD':
+                if verification_status == 200:
+                    job.update(status='ready', error_code=None, can_reverify=False)
+                return route.fulfill(status=verification_status, body='')
+            return route.continue_()
         if path.endswith('/versions'):
             return route.fulfill(json=[dict(item, version=v, is_current=v == 2, sha256=str(2 if same_content else v) * 64,
                                             created_at=item['updated_at']) for v in (2, 1)])
@@ -74,7 +96,7 @@ def check_page(page):
     page.route('**/*', serve)
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.on('dialog', lambda dialog: dialog.accept())
-    page.goto('https://fixture.test/')
+    page.goto(origin)
     expect(page.locator('#service-status')).to_have_text('运行正常')
     edge_status = page.locator('#edge-status')
     expect(edge_status).to_have_text('Cloudflare 边缘撤销：未启用')
@@ -310,14 +332,39 @@ def check_page(page):
     page.locator('#refresh').click()
     expect(page.locator('#empty')).to_be_visible()
     expect(page.locator('#total')).to_have_text('0')
+    for reason in ('archive_missing', 'archive_corrupt'):
+        heads = calls['/api/backups/job/download', 'HEAD']
+        gets = calls['/api/backups/job/download', 'GET']
+        verification_status = 503
+        job.update(status='failed', error_code=reason, can_reverify=True)
+        jobs[:] = [job, dict(job, id='ordinary-failure', error_code='storage_error', can_reverify=False)]
+        page.locator('#backup-refresh').click()
+        recover = page.get_by_role('link', name='校验并下载')
+        expect(recover).to_have_count(1)
+        expect(rows.last).to_contain_text('存储读写失败')
+        assert calls['/api/backups/job/download', 'HEAD'] == heads
+        recover.click()
+        expect(rows.first.get_by_role('alert')).to_contain_text('目录权限')
+        assert calls['/api/backups/job/download', 'GET'] == gets
+        verification_status = 200
+        with page.expect_download() as download:
+            recover.click()
+        assert download.value.suggested_filename == 'fixture.mcmbackup'
+        assert download.value.path().read_bytes() == b'fixture archive'
+        expect(rows.first.get_by_role('link', name='下载加密备份')).to_be_visible()
+        expect(rows.first).not_to_contain_text('目录权限')
     assert not errors, errors
 
 
 if __name__ == '__main__':
-    with sync_playwright() as driver:
+    with ThreadingHTTPServer(('127.0.0.1', 0), ArchiveFixture) as server, sync_playwright() as driver:
         browser = driver.chromium.launch()
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
         try:
-            check_page(browser.new_page(viewport={'width': 390, 'height': 700}))
+            check_page(browser.new_page(viewport={'width': 390, 'height': 700}), f'http://127.0.0.1:{server.server_port}')
         finally:
             browser.close()
+            server.shutdown()
+            thread.join()
     print('Chromium 管理页回归通过')

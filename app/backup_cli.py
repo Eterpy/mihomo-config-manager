@@ -46,7 +46,7 @@ def finalize_preparation(destination, result):
         con.commit()
         con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         con.execute('PRAGMA journal_mode=DELETE')
-        proof = token_fingerprint(con)
+        proof = f'v3:{secrets.token_hex(32)}:{token_fingerprint(con)}'
     finally:
         con.close()
     (destination / '.restore-proof').write_text(proof)

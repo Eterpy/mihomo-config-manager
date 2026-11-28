@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import uuid
@@ -71,20 +72,64 @@ def open_directory(path, parent=None):
         os.close(fd)
 
 
-def atomic_copy_into(source, directory, filename, mode):
+@contextmanager
+def atomic_output(directory, filename, mode, *, before_replace=None):
     temporary = ".pending-" + uuid.uuid4().hex
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     try:
-        with os.fdopen(fd, "wb") as out, source.open("rb") as src:
-            shutil.copyfileobj(src, out, length=64 * 1024)
+        with os.fdopen(fd, "wb") as out:
+            yield out
             out.flush()
             os.fchmod(out.fileno(), mode)
             os.fsync(out.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
     finally:
         with suppress(FileNotFoundError):
             os.unlink(temporary, dir_fd=directory)
+
+
+def atomic_copy_into(source, directory, filename, mode):
+    with source.open("rb") as src, atomic_output(directory, filename, mode) as out:
+        shutil.copyfileobj(src, out, length=64 * 1024)
+
+
+def copy_matching_version(path, directory, row, out) -> bool | None:
+    """Return None for an unreadable candidate. Destination write failures propagate."""
+    def open_candidate(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+
+    try:
+        src = open(path, "rb", opener=open_candidate)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.ENXIO}:
+            return False
+        return None
+    with src:
+        try:
+            info = os.fstat(src.fileno())
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size != row["size"]:
+            return False
+        out.seek(0)
+        out.truncate()
+        sha = hashlib.sha256()
+        remaining = row["size"]
+        while True:
+            try:
+                block = src.read(min(65536, remaining + 1))
+            except OSError:
+                return None
+            if not block:
+                return remaining == 0 and sha.hexdigest() == row["sha256"]
+            if len(block) > remaining:
+                return False
+            out.write(block)
+            sha.update(block)
+            remaining -= len(block)
 
 
 class Store:
@@ -128,7 +173,9 @@ class Store:
             if not version and (marker.exists() or self.witness.path.exists() or self.witness.path.is_symlink()
                                 or (legacy.exists() and any(legacy.iterdir())) or any(p != self.incoming for p in self.private.iterdir())
                                 or any(self.published.iterdir()) or backups.is_symlink()
-                                or (backups.exists() and any(backups.iterdir()))
+                                or (backups.exists() and any(
+                                    p.name != 'lost+found' or not stat.S_ISDIR(p.lstat().st_mode)
+                                    for p in backups.iterdir()))
                                 or any(path.parent.glob("manager.sqlite3-*"))):
                 raise MissingDatabase("数据库缺失或未初始化，数据目录中仍有记录。已停止启动，请从加密备份恢复或人工核查。")
             self.db = Database(path)
@@ -184,7 +231,13 @@ class Store:
 
     def preview(self, config_id):
         row = self.get(config_id)
-        return self._read_version(config_id, row)
+        try:
+            return self._read_version(config_id, row)
+        except AppError:
+            latest = self.get(config_id)
+            if latest["version"] == row["version"]:
+                raise
+        return self._read_version(config_id, latest)
 
     def _read_version(self, config_id, row):
         path = self._version_path(config_id, row["version"])
@@ -229,9 +282,11 @@ class Store:
                         os.mkdir(name, 0o700, dir_fd=parent)
                         os.fsync(parent)
                     parent = stack.enter_context(open_directory(name, parent))
+                # Opening the final directory read-only does not check search permission.
+                os.stat(".", dir_fd=parent)
             except OSError as exc:
-                if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EEXIST}:
-                    raise AppError(503, "私有版本目录异常") from None
+                if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EEXIST, errno.EACCES, errno.EPERM}:
+                    raise AppError(503, "私有版本目录异常，请检查挂载和目录权限，必要时从备份离线恢复") from None
                 raise
             yield parent
 
@@ -244,11 +299,25 @@ class Store:
             pass
         raise CurrentVersionError(row["id"], row["version"])
 
+    def _require_current(self, row):
+        # Refuse before committing an intent that _finish could not publish;
+        # otherwise the whole store stops accepting writes, including repairs.
+        try:
+            self._current_source(row)
+        except CurrentVersionError:
+            raise AppError(409, "当前版本文件缺失或校验失败，请先上传原文、新版本或从历史版本修复",
+                           code="current_invalid") from None
+
     def _publish(self, row):
         source = self._current_source(row)
         destination = self._token_path(row["token"])
-        if destination.is_symlink() or not destination.exists() or digest(destination) != row["sha256"]:
-            atomic_copy(source, destination, 0o644)
+        try:
+            intact = not destination.is_symlink() and destination.is_file() and digest(destination) == row["sha256"]
+        except OSError:
+            intact = False
+        if not intact:
+            with open_directory(self.published) as directory:
+                atomic_copy_into(source, directory, destination.name, 0o644)
         elif (destination.stat().st_mode & 0o7777) != 0o644:
             os.chmod(destination, 0o644)
 
@@ -300,8 +369,13 @@ class Store:
                 for row in rows[retain:]:
                     con.execute("DELETE FROM versions WHERE config_id = ? AND version = ?", (config_id, row["version"]))
             for name in os.listdir(directory):
-                if name not in keep:
+                if name in keep:
+                    continue
+                mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
+                if stat.S_ISREG(mode):
                     os.unlink(name, dir_fd=directory)
+                else:
+                    self._quarantine(self.private / config_id / "versions" / name, directory)
             os.fsync(directory)
 
     def _inspect_recovery(self, con):
@@ -343,20 +417,23 @@ class Store:
                         uncommitted.append(path)
         return uncommitted
 
-    def _quarantine(self, path):
+    def _quarantine(self, path, parent_fd=None):
         quarantine = self.root / "quarantine"
         if quarantine.is_symlink():
-            raise RuntimeError("隔离目录异常")
+            raise OSError("隔离目录异常")
         quarantine.mkdir(mode=0o700, exist_ok=True)
         dest = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-"), dir=quarantine))
         target = dest / path.relative_to(self.private)
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path.rename(target)
+        os.rename(path if parent_fd is None else path.name, target, src_dir_fd=parent_fd)
         for directory in target.parents:
             sync_dir(directory)
             if directory == self.root:
                 break
-        sync_dir(path.parent)
+        if parent_fd is None:
+            sync_dir(path.parent)
+        else:
+            os.fsync(parent_fd)
 
     def recover(self):
         with self.lock:
@@ -442,6 +519,48 @@ class Store:
             self._complete(config_id)
             return self.get(config_id)
 
+    def _repair_current(self, con, row, directory, source, same_content):
+        current = self._version_path(row["id"], row["version"])
+
+        def try_candidates(out):
+            if same_content:
+                yield copy_matching_version(source, None, row, out)
+            if row["enabled"]:
+                with ExitStack() as stack:
+                    try:
+                        public = stack.enter_context(open_directory(self.published))
+                    except OSError:
+                        result = None
+                    else:
+                        result = copy_matching_version(self._token_path(row["token"]).name, public, row, out)
+                yield result
+            versions = con.execute(
+                "SELECT version FROM versions WHERE config_id=? AND version<? AND size=? AND sha256=? ORDER BY version DESC",
+                (row["id"], row["version"], row["size"], row["sha256"]),
+            )
+            for version, in versions:
+                yield copy_matching_version(f"{version}.yaml", directory, row, out)
+
+        def preserve_damaged_entry():
+            try:
+                os.stat(current.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            self._quarantine(current, directory)
+
+        with atomic_output(directory, current.name, 0o600, before_replace=preserve_damaged_entry) as out:
+            unreadable = False
+            for matched in try_candidates(out):
+                if matched:
+                    break
+                if matched is None:
+                    unreadable = True
+            else:
+                if unreadable:
+                    raise AppError(503, "暂时无法读取修复副本，请检查目录权限和磁盘后重试，或补传当前版本原文")
+                raise AppError(409, f"无法修复需要保留的版本 {row['version']}，请上传该版本的原始文件或从备份离线恢复",
+                               code="current_invalid")
+
     def replace(self, config_id, source: Path, filename: str, source_version=None, *, expected_current_version=None):
         with self.lock:
             self._writable()
@@ -451,18 +570,23 @@ class Store:
                     if expected_current_version is not None:
                         self.check_revision(row, "version", expected_current_version)
                     with self._version_directory(config_id) as directory:
-                        sha = digest(source)
-                        if sha == row["sha256"]:
-                            current_path = self._version_path(config_id, row["version"])
-                            if version_matches(current_path, row):
+                        try:
+                            sha = digest(source)
+                        except OSError:
+                            raise AppError(503, "暂时无法读取提交的文件，请检查权限和磁盘后重试") from None
+                        same_content = sha == row["sha256"]
+                        try:
+                            self._current_source(row)
+                        except CurrentVersionError:
+                            # Until commit, recovery still needs the current version even with zero history.
+                            if same_content or self.settings.history_versions:
+                                self._repair_current(con, row, directory, source, same_content)
+                        else:
+                            if same_content:
                                 message = "文件内容相同，未生成新版本" if source_version is None else "所选版本与当前版本内容相同，无需回滚"
                                 if row["enabled"]:
                                     self._publish(row)
                                 raise AppError(409, message, code="unchanged", current=self._view(row))
-                            # Restore the retained history entry as well as creating the new current version.
-                            if current_path.exists() or current_path.is_symlink():
-                                self._quarantine(current_path)
-                            atomic_copy_into(source, directory, current_path.name, 0o600)
                         version, stamp = row["version"] + 1, next_update(row["updated_at"])
                         atomic_copy_into(source, directory, f"{version}.yaml", 0o600)
                     size = source.stat().st_size
@@ -483,8 +607,12 @@ class Store:
                     row = self._row(con, config_id)
                     if expected_updated_at is not None:
                         self.check_revision(row, "updated_at", expected_updated_at)
-                    token = self._new_token(con) if action == "rotate-token" else row["token"]
                     enabled = action == "enable" if action in {"enable", "disable"} else row["enabled"]
+                    if action in {"enable", "rotate-token"}:
+                        with self._version_directory(config_id):
+                            if enabled:
+                                self._require_current(row)
+                    token = self._new_token(con) if action == "rotate-token" else row["token"]
                     state = "deleting" if action == "delete" else "pending"
                     con.execute("UPDATE configs SET token=?, enabled=?, status=?, updated_at=? WHERE id=?", (token, int(enabled), state, next_update(row["updated_at"]), config_id))
                     con.execute("INSERT INTO operations VALUES (?, ?)", (config_id, row["token"] if action == "rotate-token" else None))
@@ -545,5 +673,6 @@ class Store:
                 raise AppError(409, "配置已在其他页面修改，请刷新后重试", code="stale", current=current)
             if version == current["version"]:
                 raise AppError(409, "当前版本已变化或目标就是当前版本，请刷新")
-            path, row = self.historical(config_id, version)
+            with self._version_directory(config_id):
+                path, row = self.historical(config_id, version)
             return self.replace(config_id, path, row["filename"], version)

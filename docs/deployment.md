@@ -60,7 +60,7 @@ sudo docker compose exec -T public nginx -t
 
 初始化本项目的 `data/`、`published/` 和 `state/`。Compose 固定设置 `PUBLISHED_DIR=/published`、`STATE_DIR=/state`；直接运行时默认取数据目录的同级目录。这三个目录必须互相独立。admin UID/GID 为 `10001:10001`，状态目录、数据库目录和私有目录 700、文件 600；published 目录 755、文件 644。public UID/GID 为 `101:101`，只读挂载 published。不要使用 `chmod 777`，不要在服务运行时重新初始化权限。
 
-默认端口为管理 `127.0.0.1:18081`、订阅 `127.0.0.1:18080`。若冲突，统一调整 `compose.yaml`、`scripts/preflight.sh`、Tunnel 路由及相关部署测试；保持 loopback 绑定。预检只适用于首次启动，已有项目会占用自己的端口。
+默认端口为管理 `127.0.0.1:18081`、订阅 `127.0.0.1:18080`。若冲突，统一调整 `compose.yaml`、`scripts/preflight.sh`、Tunnel 路由及相关部署测试；保持 loopback 绑定。若提示 `ss` 查询失败，修复命令或权限并重新运行预检。预检只适用于首次启动，已有项目会占用自己的端口。
 
 ```sh
 # Host 改为自己配置的管理域名；无 JWT，预期 401。

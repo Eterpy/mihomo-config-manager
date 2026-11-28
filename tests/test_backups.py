@@ -1,5 +1,6 @@
 from tests.helpers import link, revision
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -70,6 +71,79 @@ def test_backup_restore(upload, client, application, settings, tmp_path):
     assert not (tmp_path / 'tampered-output' / 'db').exists()
     assert client.delete(f'/api/backups/{ident}').status_code == 204
     assert not path.exists()
+
+
+def test_analyzed_database_backup_round_trip(upload, client, application, tmp_path):
+    old, current = b'v: one\r\n', b'v: two\n'
+    cid = upload(old).json()['id']
+    base = '/api/configs/' + cid
+    assert client.put(base + '/content', params={'expected_current_version': 1},
+                      files={'file': ('new.yaml', current)}).status_code == 200
+    with application.state.store.db.connect() as con:
+        con.execute('ANALYZE')
+    ident = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    assert finish(client, ident)['status'] == 'ready'
+    archive = tmp_path / 'download'
+    response = client.get(f'/api/backups/{ident}/download')
+    assert response.status_code == 200
+    archive.write_bytes(response.content)
+    for action in (unpack_verified, prepare):
+        target = tmp_path / action.__name__
+        assert action(archive=archive, destination=target, password=PASSWORD, limit=1024**3)['versions'] == 2
+        versions = target / 'private' / cid / 'versions'
+        assert (versions / '1.yaml').read_bytes() == old
+        assert (versions / '2.yaml').read_bytes() == current
+        with sqlite3.connect(target / 'db/manager.sqlite3') as con:
+            assert not con.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'sqlite_stat*'").fetchall()
+    with application.state.store.db.connect() as con:
+        assert con.execute("SELECT 1 FROM sqlite_stat1").fetchone()
+
+
+@pytest.mark.parametrize('ddl', [
+    'CREATE TABLE sqliteXstat1(tbl,idx,stat)',
+    'CREATE VIEW unexpected AS SELECT name FROM configs',
+    'CREATE TRIGGER unexpected AFTER INSERT ON configs BEGIN SELECT 1; END',
+])
+def test_extra_objects_fail_backup(client, application, ddl):
+    with application.state.store.db.connect() as con:
+        con.execute(ddl)
+    ident = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    assert finish(client, ident)['status'] == 'failed'
+    assert client.get(f'/api/backups/{ident}/download').status_code == 409
+
+
+@pytest.mark.parametrize('phase', ['after_copy', 'tar_read'])
+def test_backup_rejects_changed_snapshot_bytes(upload, client, application, monkeypatch, phase):
+    import tarfile
+    raw = b'v: one\n'
+    cid = upload(raw).json()['id']
+    jobs = application.state.backups
+    changed = []
+    def change():
+        path, = jobs.root.glob(f'.work-*/snapshot/private/{cid}/versions/1.yaml')
+        path.write_bytes(b'v: two\n')
+        changed.append(path)
+    if phase == 'after_copy':
+        copy = jobs._snapshot
+        def alter_copy(*args):
+            quota = copy(*args)
+            change()
+            return quota
+        monkeypatch.setattr(jobs, '_snapshot', alter_copy)
+    else:
+        add = tarfile.TarFile.addfile
+        def alter_on_read(tar, member, fileobj=None):
+            if member.name.endswith('.yaml'):
+                change()
+            return add(tar, member, fileobj)
+        monkeypatch.setattr(tarfile.TarFile, 'addfile', alter_on_read)
+    ident = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    jobs.pool.submit(lambda: None).result(timeout=10)
+    row, = client.get('/api/backups').json()['items']
+    assert changed and row['status'] == 'failed' and not row.get('can_reverify')
+    assert client.get(f'/api/backups/{ident}/download').status_code == 409
+    assert not list(jobs.root.glob('*.mcmbackup')) and not list(jobs.root.glob('.work-*'))
+    assert application.state.store.preview(cid) == raw
 
 
 def test_restore_republishes_enabled_bytes_after_unpacking(upload, client, application, settings, tmp_path):
@@ -304,6 +378,189 @@ def test_failure_record_retries_preserve_reason_and_stop_on_shutdown(client, app
         assert attempts == ['quota_exceeded'] * 3
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason='root can traverse a mode-000 backup directory')
+def test_unsearchable_backup_directory_does_not_strand_job(client, application):
+    backups = application.state.backups
+    backups.root.chmod(0)
+    try:
+        created = client.post('/api/backups', json={'password': PASSWORD})
+        assert created.status_code == 503
+        with backups.store.db.connect() as con:
+            assert not con.execute('SELECT 1 FROM backup_jobs').fetchone()
+    finally:
+        backups.root.chmod(0o700)
+    retry = client.post('/api/backups', json={'password': PASSWORD})
+    assert retry.status_code == 202 and finish(client, retry.json()['id'])['status'] == 'ready'
+
+
+@pytest.mark.parametrize('fail_registration', [False, True])
+def test_cleanup_failure_cannot_strand_accepted_backup(client, application, monkeypatch, fail_registration):
+    import errno
+
+    backups = application.state.backups
+    update, unlink = backups.update, os.unlink
+    registrations = []
+    def fail_publication(ident, state, **values):
+        if state == 'ready':
+            raise OSError(errno.ENOSPC, 'injected')
+        if state == 'failed':
+            registrations.append(values['error_code'])
+            if fail_registration and len(registrations) == 1:
+                raise sqlite3.OperationalError('injected')
+        update(ident, state, **values)
+
+    def refuse_cleanup(path, **kwargs):
+        if str(path).endswith('.mcmbackup') and kwargs.get('dir_fd') is not None:
+            raise PermissionError('injected')
+        return unlink(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backups, 'update', fail_publication)
+        patch.setattr(os, 'unlink', refuse_cleanup)
+        created = client.post('/api/backups', json={'password': PASSWORD})
+        assert created.status_code == 202
+        ident = created.json()['id']
+        backups.pool.submit(lambda: None).result(timeout=5)
+    row = backups.get(ident)
+    assert registrations == ['disk_space'] * (2 if fail_registration else 1)
+    assert (row['status'], row['error_code']) == ('failed', 'disk_space')
+    remaining = (backups.root / (ident + '.mcmbackup')).stat().st_size
+    assert remaining > 0 and client.get('/api/backups').json()['used_bytes'] == remaining
+    assert client.get(f'/api/backups/{ident}/download').status_code == 409
+    assert client.delete('/api/backups/' + ident).status_code == 204
+    assert client.get('/api/backups').json()['used_bytes'] == 0
+    retry = client.post('/api/backups', json={'password': PASSWORD})
+    assert retry.status_code == 202 and finish(client, retry.json()['id'])['status'] == 'ready'
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='requires directory permissions to be enforced')
+def test_delete_retries_cleanup_of_plaintext_snapshot(client, upload, application, monkeypatch, caplog):
+    import app.backups as module
+
+    ident = upload(b'profile: fixture\n').json()['id']
+    backups = application.state.backups
+    encrypt = module.encrypt
+    def lose_access(archive, destination, password, limit, workspace):
+        assert os.stat(archive, dir_fd=workspace).st_size > 0
+        backups.root.chmod(0)
+        return encrypt(archive, destination, password, limit, workspace)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(module, 'encrypt', lose_access)
+            created = client.post('/api/backups', json={'password': PASSWORD})
+            assert created.status_code == 202
+            job = created.json()['id']
+            url = '/api/backups/' + job
+            backups.pool.submit(lambda: None).result(timeout=5)
+        assert f'backup_work_cleanup_failed job_id={job}' in caplog.text
+        assert client.delete(url).status_code == 503
+        row = client.get(url).json()
+        assert (row['status'], row['error_code']) == ('failed', 'storage_error')
+    finally:
+        backups.root.chmod(0o700)
+    work = backups.root / ('.work-' + job)
+    assert (work / 'snapshot/db/manager.sqlite3').is_file() and (work / 'archive.tar.gz').is_file()
+    assert (work / 'snapshot/private' / ident / 'versions/1.yaml').read_bytes() == b'profile: fixture\n'
+    assert client.delete(url).status_code == 204
+    assert not work.exists() and not (backups.root / (job + '.mcmbackup')).exists()
+    retry = client.post('/api/backups', json={'password': PASSWORD})
+    assert retry.status_code == 202 and finish(client, retry.json()['id'])['status'] == 'ready'
+
+
+@pytest.mark.parametrize('top_level_link', [True, False])
+def test_deleting_job_preserves_work_link_targets(client, application, tmp_path, top_level_link):
+    backups = application.state.backups
+    job = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    backups.pool.submit(lambda: None).result(timeout=5)
+    outside = tmp_path / 'other'
+    outside.mkdir()
+    evidence = outside / 'keep'
+    evidence.write_bytes(b'keep')
+    work = backups.root / ('.work-' + job)
+    if top_level_link:
+        work.symlink_to(outside)
+    else:
+        work.mkdir()
+        (work / 'snapshot').symlink_to(outside)
+    assert client.delete('/api/backups/' + job).status_code == 204
+    assert not os.path.lexists(work) and evidence.read_bytes() == b'keep'
+
+
+def test_delete_and_worker_serialize_plaintext_cleanup(client, application, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    backups = application.state.backups
+    other = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    backups.pool.submit(lambda: None).result(timeout=5)
+    other_archive = backups.root / (other + '.mcmbackup')
+    original = other_archive.read_bytes()
+    entered, resume, deleting = threading.Event(), threading.Event(), threading.Event()
+    remove_work, delete = backups._remove_work, backups.delete
+    def pause_worker(directory, ident):
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(5)
+        remove_work(directory, ident)
+
+    def observed_delete(ident):
+        deleting.set()
+        return delete(ident)
+
+    monkeypatch.setattr(backups, '_remove_work', pause_worker)
+    monkeypatch.setattr(backups, 'delete', observed_delete)
+    job = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    url = '/api/backups/' + job
+    with ThreadPoolExecutor() as requests:
+        try:
+            assert entered.wait(5) and client.get(url).json()['status'] == 'ready'
+            deletion = requests.submit(client.delete, url)
+            assert deleting.wait(5) and not deletion.done()
+            assert (backups.root / ('.work-' + job) / 'snapshot').is_dir()
+        finally:
+            resume.set()
+        assert deletion.result(timeout=5).status_code == 204
+    assert client.get(url).status_code == 404
+    assert not (backups.root / ('.work-' + job)).exists()
+    assert not (backups.root / (job + '.mcmbackup')).exists()
+    assert other_archive.read_bytes() == original and backups.get(other)['status'] == 'ready'
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='requires directory permissions to be enforced')
+def test_old_job_can_retry_partial_cleanup_after_restart(client, application, monkeypatch):
+    from contextlib import closing
+    from app.backups import Backups
+
+    backups = application.state.backups
+    job = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    backups.pool.submit(lambda: None).result(timeout=5)
+    backups.update(job, 'failed', error_code='disk_space')
+    work = backups.root / ('.work-' + job)
+    work.mkdir()
+    (work / 'snapshot').write_bytes(b'fixture')
+    work.chmod(0)
+    try:
+        with closing(Backups(backups.store)) as reopened:
+            assert reopened.get(job)['error_code'] == 'disk_space'
+    finally:
+        work.chmod(0o700)
+    archive = backups.root / (job + '.mcmbackup')
+    unlink = os.unlink
+    def fail_archive_unlink(name, **kwargs):
+        if name == archive.name:
+            raise PermissionError('injected')
+        return unlink(name, **kwargs)
+
+    url = '/api/backups/' + job
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'unlink', fail_archive_unlink)
+        assert client.delete(url).status_code == 503
+    assert not work.exists() and archive.exists() and backups.get(job)['error_code'] == 'disk_space'
+    assert client.delete(url).status_code == 204
+    assert not archive.exists() and client.get(url).status_code == 404
+
+
 def test_accepted_archive_delete_during_quota_accounting(client, application, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import threading
@@ -311,7 +568,7 @@ def test_accepted_archive_delete_during_quota_accounting(client, application, mo
     backups = application.state.backups
     old = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
     assert finish(client, old)['status'] == 'ready'
-    delete, archives = backups.delete, backups.archives
+    delete, listdir = backups.delete, os.listdir
     accepted, enumerated = threading.Event(), threading.Event()
     deleting, resume = threading.Event(), threading.Event()
 
@@ -321,14 +578,15 @@ def test_accepted_archive_delete_during_quota_accounting(client, application, mo
         deleting.set()
         return delete(ident)
 
-    def paused_archives():
-        paths = archives()
-        enumerated.set()
-        assert resume.wait(4)
-        return paths
+    def paused_listdir(directory):
+        names = listdir(directory)
+        if old + '.mcmbackup' in names:
+            enumerated.set()
+            assert resume.wait(4)
+        return names
 
     monkeypatch.setattr(backups, 'delete', admitted_delete)
-    monkeypatch.setattr(backups, 'archives', paused_archives)
+    monkeypatch.setattr(os, 'listdir', paused_listdir)
     with ThreadPoolExecutor() as requests:
         deletion = requests.submit(client.delete, '/api/backups/' + old)
         try:
@@ -450,18 +708,18 @@ def test_schema_one_migration(settings, tmp_path):
     finally: store.close()
 
 
-def test_reads_complete_while_snapshot_copy_is_paused(upload, client, monkeypatch):
+def test_reads_complete_while_snapshot_copy_is_paused(upload, client, application, monkeypatch):
     import threading
-    import app.backups as module
+    jobs = application.state.backups
     item = upload().json()
     base = '/api/configs/' + item['id']
     copying, proceed = threading.Event(), threading.Event()
-    copy = module.atomic_copy
+    copy = jobs._copy_version
     def paused_copy(*args):
         copying.set()
         assert proceed.wait(5)
         return copy(*args)
-    monkeypatch.setattr(module, 'atomic_copy', paused_copy)
+    monkeypatch.setattr(jobs, '_copy_version', paused_copy)
     ident = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
     try:
         assert copying.wait(5)

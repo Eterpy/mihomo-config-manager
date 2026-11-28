@@ -1,4 +1,7 @@
+import os
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 import yaml
@@ -59,3 +62,66 @@ def test_frontend_uses_text_nodes():
     js = (ROOT / "app/static/app.js").read_text()
     assert "innerHTML" not in js and "eval(" not in js
     assert '$("#preview-content").textContent' in js
+
+
+@pytest.mark.parametrize('shell', ['sh', 'dash'])
+def test_upgrade_precheck_preserves_evidence_before_initialization(tmp_path, shell):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    script = scripts / 'init-data.sh'
+    shutil.copy(ROOT / 'scripts/init-data.sh', script)
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    for name, body in [('id', 'echo 0'), ('chown', 'exit 0')]:
+        command = tools / name
+        command.write_text('#!/bin/sh\n' + body + '\n')
+        command.chmod(0o700)
+    env = dict(os.environ, PATH=str(tools) + ':' + os.environ['PATH'])
+    def run(*args):
+        return subprocess.run([shell, str(script), *args], env=env, capture_output=True, text=True)
+
+    record = tmp_path / 'data/quarantine/20261129T010203Z-a1b2_c3d'
+    record.mkdir(parents=True)
+    private = tmp_path / 'data/private'
+    private.mkdir(mode=0o750)
+    private.chmod(0o750)
+    target = tmp_path / 'fixture-secret-target'
+    target.write_bytes(b'evidence')
+    link = record / 'sensitive-filename'
+    link.symlink_to(target)
+    def metadata():
+        return [(s.st_mode, s.st_uid, s.st_gid, s.st_mtime_ns)
+                for s in (p.lstat() for p in (record, private, target, link))]
+
+    before = metadata()
+    refused = run('--check')
+    assert refused.returncode and record.name in refused.stderr and '受保护位置' in refused.stderr
+    assert link.name not in refused.stderr and target.name not in refused.stderr
+    assert metadata() == before and target.read_bytes() == b'evidence'
+    assert not (tmp_path / 'published').exists() and not (tmp_path / 'state').exists()
+
+    record.rename(tmp_path / 'saved-evidence')
+    reserved = tmp_path / 'data/backups/lost+found'
+    reserved.mkdir(parents=True, mode=0o700)
+    (reserved / 'recovered-link').symlink_to(target)
+    assert run('--check').returncode == 0
+    assert not (tmp_path / 'data/db').exists() and not (tmp_path / 'published').exists()
+    # A new link introduced after the live check must block initialization as well.
+    active = private / 'sensitive-filename'
+    active.symlink_to(target)
+    refused = run()
+    assert refused.returncode and '私有配置' in refused.stderr and active.name not in refused.stderr
+    assert not (tmp_path / 'state').exists() and target.read_bytes() == b'evidence'
+    active.unlink()
+    assert run().returncode == 0
+    assert (tmp_path / 'state').is_dir() and (tmp_path / 'published').is_dir()
+    assert (tmp_path / 'saved-evidence' / link.name).is_symlink()
+    assert (reserved / 'recovered-link').is_symlink()
+    assert target.read_bytes() == b'evidence'
+
+    find = tools / 'find'
+    find.write_text('#!/bin/sh\necho sensitive-filename >&2\nexit 1\n')
+    find.chmod(0o700)
+    for args in [('--check',), ()]:
+        refused = run(*args)
+        assert refused.returncode and '遍历权限' in refused.stderr and 'sensitive-filename' not in refused.stderr

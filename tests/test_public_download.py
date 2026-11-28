@@ -63,6 +63,10 @@ def test_live_download_lifecycle(remote):
     assert urlsplit(link(remote, response.json())).path == path
     status, _, body = request_public(path, headers={"If-Modified-Since": "Wed, 31 Dec 2098 23:59:59 GMT", "If-None-Match": '"old"'})
     assert status == 200 and body == updated
+    status, _, body = request_public(path, headers={"If-None-Match": "*"})
+    assert status == 304 and body == b""
+    status, _, body = request_public(path, headers={"If-Unmodified-Since": "Sat, 01 Jan 2000 00:00:00 GMT"})
+    assert status == 412 and b"412 Precondition Failed" in body and updated not in body
     assert remote.post(base + "/disable", params=revision(remote, base)).status_code == 200
     assert request_public(path)[0] == 404
     assert remote.post(base + "/enable", params=revision(remote, base)).status_code == 200

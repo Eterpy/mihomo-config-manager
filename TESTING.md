@@ -17,6 +17,12 @@ python3.14 -m venv .venv
 
 `backup.sh` 的控制流测试使用模拟 Docker 和真实 SQLite 核验，不等于已经运行真实容器恢复。Starlette 测试客户端可能输出 httpx 后端弃用警告，升级依赖时需要关注。
 
+从保留实际 `v0.4.1` 标签的工作树运行以下回归。它用标签源码创建含 SQLite 统计表的归档，核对原地升级后的原订阅链接，并分别用新版和旧版校验、恢复对方生成的归档，检查 Token 换新及两个版本的原始字节。
+
+```sh
+.venv/bin/python -m tests.release_compatibility
+```
+
 ## 边缘撤销
 
 在项目 Python 测试环境中，使用 Node.js 24 或更新版本：
@@ -50,6 +56,8 @@ sh scripts/test-containers.sh
 测试 runner 的 `/tmp` 允许执行程序，因为 `backup.sh` 和预检脚本的测试会运行模拟的 `docker`、`id`、`flock` 等命令；这只用于一次性测试容器。初始化容器可能被 `docker compose run` 重复执行，它不会覆盖已生成的测试签名密钥。
 
 GitHub Actions 的 `source-and-tests` 与 `containers` 任务分别对应上面的 Python 测试与隔离容器验收；仓库实际运行后的 CI 状态才代表该环境验证结果。
+
+Linux 的 `source-and-tests` 还会在私有挂载命名空间中挂接临时备份盘，在首次备份加密前卸载，验证重启后可读的空挂载点返回 503，再挂回原目录并检查明文清理。Linux 测试机安装开发依赖后可运行 `sudo unshare --mount --propagation private -- "$PWD/.venv/bin/python" -m tests.linux_backup_mount`。
 
 ## 发布与语法检查
 
@@ -92,6 +100,12 @@ python -m tests.browser_review
 
 | 日期 | 环境 | 检查 | 结果 |
 |---|---|---|---|
+| 2026-11-29 | macOS，Python 3.14，真实 Nginx、Chromium 和 v0.4.1 标签源码 | 实际 `ANALYZE` 库双向备份恢复、快照复制后及封包中同长度改写、补齐或换回归档、空库恢复身份、ext4 保留目录、端口查询失败 | 非容器 414 项通过，1 项 Linux 专用测试跳过。Nginx HTTP 6 项、三类快照回退、Worker 5 项及 Chromium 的两条复核下载路径通过。原地升级保留原链接，双向恢复轮换 Token，历史和当前字节均匹配。真实 Linux 挂载、镜像构建、容器 HTTP 和交互恢复由同一候选提交的 CI 记录验收。 |
+| 2026-11-29 | macOS，Python 3.14，真实 Nginx 和 Chromium | 存储 UUID 双标识、首次备份失败后离线重启、同名归档和空目录替换、创建与删除中途换盘、绑定中断及人工确认 | 非容器 388 项通过，1 项 Linux 专用测试跳过。Nginx HTTP 6 项、三类快照回退、Worker 5 项及 Chromium 回归通过。v0.4.1 归档完成自动绑定；旧版和新版归档均能恢复历史和当前内容、轮换 Token 并生成新的存储标识。Linux 真实挂载和容器恢复待 CI。 |
+| 2026-11-29 | macOS，Python 3.14，真实 Nginx 和 Chromium | 公开目录不可读时从历史修复、发布重放、备份扫描中断、旧误标归档校验及并发删除或替换 | 非容器 379 项通过，1 项 Linux 内存限制测试跳过。Nginx HTTP 6 项、三类快照回退及 Worker 5 项通过。Chromium 验证了重试和实际下载字节。v0.4.1 误标备份升级后可校验下载，离线恢复的当前和历史内容及 Token 换新均通过。Linux Docker 验收待 CI。 |
+| 2026-11-29 | macOS，Python 3.14，sh / dash，真实 Nginx 和 Chromium | 零历史补传原文后在 SQLite 提交前退出、备份明文删除失败重试及并发收尾、v0.4.1 在线升级预检和加密归档恢复 | 非容器 359 项通过，1 项 Linux 内存限制测试跳过。中断重启后的原链接返回 200 且原文匹配。隔离证据使预检退出时旧服务仍在线；升级后原链接有效，归档恢复后旧链接 404、新链接 200。Nginx HTTP 6 项、Worker 5 项、Chromium 及恢复控制器中断回归通过。Linux Docker 容器验收待 CI。 |
+| 2026-11-29 | macOS，Python 3.14，真实 Nginx 和 Chromium | 从公开或历史副本修复并离线校验整库备份、无原文时拒绝、零历史清理中断续作、目录权限、备份失败登记、并发预览和条件 GET | 非容器 350 项通过，1 项 Linux 内存限制测试跳过。Nginx HTTP 6 项、三类快照回退、恢复中断后的链接检查、Worker 5 项及 Chromium 回归通过。Linux Docker 实机恢复待 CI |
+| 2026-11-29 | macOS，Python 3.14，Node.js 25 | 当前私有文件损坏时启用、重置 Token 先拒绝再修复，停用和删除仍可执行 | 非容器 328 passed、1 skipped（Linux 内存限制）；新增用例在修复前失败。Worker 测试 4 passed，发布检查、JS 与 Shell 语法、`pip check` 通过。未运行真实 Nginx、Chromium 和 Docker，容器验收与 Linux 实机恢复待 CI |
 | 2026-11-29 | macOS，Python 3.14，Bash / dash、真实 Nginx、Chromium | 备份受理后 SQLite WAL 连续两次写入超时、失败登记重试、关闭及重启恢复 | 非容器各 324 passed、1 skipped（Linux 内存限制）。释放写锁后，无需 API 请求或重启即可登记原失败原因；任务可删除，新备份可完成。HTTP 6 passed，三类快照回退、Worker 404 对照和 Chromium 回归通过。Linux Docker 实机恢复待 CI |
 | 2026-11-29 | macOS，Python 3.14，Bash / dash、真实 Nginx、Chromium | 备份插入后 SQLite 独占锁、线程池拒绝、提交失败、整页重载后首次备份列表 503，以及 /tmp 下恢复后的有效链接对照 | 非容器各 321 passed、1 skipped（Linux 内存限制）。备份受理后完成，两种失败均无遗留任务且可重试。启用链接 GET/HEAD 均为 200、GET 内容一致，旧链接及停用链接均为 404。常规 HTTP 6 passed，三类快照回退、Worker 404 对照及 Chromium 回归通过。Linux Docker 实机恢复仍待 CI |
 | 2026-11-29 | macOS，Python 3.14，Bash / dash、真实 Nginx、Chromium | 0.5.0 恢复启动前落盘、单行密码、备份配额并发、SQLite 写锁、受理后重试、乱序预览及备份下载焦点 | 非容器各 318 passed、1 skipped（Linux 内存限制）。管理 API 停用成功后中断并续作，真实 Nginx 对旧链接和停用后的新链接均返回 404；常规 HTTP 6 passed、三类快照回退、Worker 404 对照及 Chromium 回归通过。Linux Docker 实机恢复仍待 CI |
