@@ -241,6 +241,7 @@ class Backups:
         self.root.mkdir(mode=0o700, exist_ok=True)
         self.root.chmod(0o700)
         self.gate = threading.Lock()
+        self.stopping = threading.Event()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         with store.db.connect() as con:
             con.execute("UPDATE backup_jobs SET status='failed',error_code='interrupted' WHERE status NOT IN ('ready','failed')")
@@ -259,6 +260,7 @@ class Backups:
             raise ArchiveLimit('size')
 
     def close(self):
+        self.stopping.set()
         self.pool.shutdown(wait=True)
 
     def archives(self):
@@ -268,14 +270,20 @@ class Backups:
     def unregistered_id(path):
         return 'file-' + hashlib.sha256(os.fsencode(path.name)).hexdigest()
 
-    def list(self):
-        with self.archive_lock, self.store.db.connect() as con:
+    def archive_stats(self):
+        # Both quota accounting and listing use one locked view of the files.
+        with self.archive_lock:
             files = {}
             for path in self.archives():
                 try:
                     files[path.name] = path.stat()
                 except FileNotFoundError:
                     continue
+            return files
+
+    def list(self):
+        with self.archive_lock, self.store.db.connect() as con:
+            files = self.archive_stats()
             used = sum(info.st_size for info in files.values())
             items = [dict(r) for r in con.execute('SELECT * FROM backup_jobs ORDER BY created_at DESC')]
             for item in items:
@@ -312,19 +320,41 @@ class Backups:
         self.store._writable()
         if not 16 <= len(password) <= 256:
             raise AppError(422, '密码长度必须为 16–256 个字符')
+        if '\n' in password or '\r' in password:
+            raise AppError(422, '备份密码必须是单行，不能包含换行或回车')
+        ident = str(uuid.uuid4())
+        committed = concurrent.futures.Future()
+
+        def run_after_commit():
+            nonlocal password
+            if committed.result():
+                try:
+                    retry_code = self.run(ident, password)
+                    password = None
+                    if retry_code is not None:
+                        self._retry_failure(ident, retry_code)
+                finally:
+                    self.gate.release()
+
         if not self.gate.acquire(blocking=False):
             raise AppError(429, '已有备份任务正在执行')
-        ident = str(uuid.uuid4())
         try:
             with self.store.db.connect() as con:
-                con.execute("INSERT INTO backup_jobs(id,status,created_at) VALUES (?,'queued',?)", (ident, now()))
-            self.pool.submit(self.run, ident, password)
-            return self.get(ident)
-        except Exception:
+                job = dict(con.execute(
+                    "INSERT INTO backup_jobs(id,status,created_at) VALUES (?,'queued',?) RETURNING *",
+                    (ident, now()),
+                ).fetchone())
+                # Refusal rolls back the insert. An accepted worker waits for the commit.
+                self.pool.submit(run_after_commit)
+        except BaseException:
+            committed.set_result(False)
             self.gate.release()
             raise
+        committed.set_result(True)
+        return job
 
     def run(self, ident, password):
+        """Return the failure code if the terminal status still needs to be persisted."""
         work = self.root / ('.work-' + ident)
         output = self.root / (ident + '.mcmbackup')
         try:
@@ -339,7 +369,7 @@ class Backups:
                     with self.store.db.connect() as con:
                         rows = con.execute('SELECT * FROM versions').fetchall()
                         total = sum(r['size'] for r in rows) + self.store.db.path.stat().st_size
-                        used = sum(p.stat().st_size for p in self.archives())
+                        used = sum(info.st_size for info in self.archive_stats().values())
                         limit = self.store.settings.backup_max_bytes
                         quota = self.store.settings.backup_quota_bytes - used
                         if len(rows) > 50000 or tar_bytes([self.store.db.path.stat().st_size, *(r['size'] for r in rows)]) > limit:
@@ -386,11 +416,24 @@ class Backups:
                 code = 'disk_space'
             with self.archive_lock:
                 output.unlink(missing_ok=True)
-                self.update(ident, 'failed', error_code=code)
+                try:
+                    self.update(ident, 'failed', error_code=code)
+                except sqlite3.Error:
+                    return code
         finally:
             password = None
             shutil.rmtree(work, ignore_errors=True)
-            self.gate.release()
+
+    def _retry_failure(self, ident, code):
+        # Retry only the terminal DB write, outside both storage locks.
+        # If stopped, startup will mark the unfinished row as interrupted.
+        delay = 0.5
+        while not self.stopping.wait(delay):
+            try:
+                self.update(ident, 'failed', error_code=code)
+                return
+            except sqlite3.Error:
+                delay = min(delay * 2, 30)
 
     @contextmanager
     def download(self, ident):

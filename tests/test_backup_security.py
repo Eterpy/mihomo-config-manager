@@ -56,20 +56,39 @@ def test_restore_guard_rejects_old_tokens_and_publications(upload, client, appli
     prepare(original, restored, PASSWORD, 1024**3)
     expected = tmp_path / 'expected-proof'
     shutil.copyfile(restored / '.restore-proof', expected)
-    verify_install(restored, expected)
+    published = tmp_path / 'restore-published'
+    published.mkdir()
+    verify_install(restored, expected, published)
     old_token = link(client, item).split('/s/')[1].split('/')[0]
-    forbidden = restored / 'published' / (old_token + '.yaml')
+    forbidden = published / (old_token + '.yaml')
     forbidden.write_bytes(b'proxies: []\n')
     with pytest.raises(ValueError, match='publication'):
-        verify_install(restored, expected)
+        verify_install(restored, expected, published)
     forbidden.unlink()
+    pending = published / ('.pending-' + 'a' * 32)
+    outside = tmp_path / 'untouched'
+    outside.write_bytes(b'keep')
+    pending.symlink_to(outside)
+    for clear in (False, True):
+        with pytest.raises(ValueError, match='publication'):
+            verify_install(restored, expected, published, clear=clear)
+    assert outside.read_bytes() == b'keep' and pending.is_symlink()
+    pending.unlink()
+    pending.write_bytes(b'partial')
+    unknown = published / '.pending-not-a-uuid'
+    unknown.touch()
+    with pytest.raises(ValueError, match='publication'):
+        verify_install(restored, expected, published, clear=True)
+    assert pending.is_file() and unknown.is_file()
+    unknown.unlink()
+    pending.unlink()
     with sqlite3.connect(restored / 'db/manager.sqlite3') as con:
         con.execute('UPDATE configs SET token=?', (old_token,))
     with pytest.raises(ValueError, match='identity'):
-        verify_install(restored, expected)
+        verify_install(restored, expected, published)
     (restored / '.restore-proof').unlink()
     with pytest.raises(ValueError, match='proof'):
-        verify_install(restored, expected)
+        verify_install(restored, expected, published)
 
 
 @pytest.mark.parametrize('endpoint', ['versions', 'versions/1/preview', 'rollback', 'backups', 'backup', 'download', 'delete'])
@@ -156,6 +175,8 @@ def test_resume_never_starts_containers_after_guard_failure(tmp_path, state):
     (project / '.env').touch()
     (scripts / 'check-compose-project.sh').write_bytes(Path('scripts/check-compose-project.sh').read_bytes())
     (project / '.restore-state').write_text(state)
+    (project / 'published').mkdir()
+    (project / 'state').mkdir()
     for directory in ['data/db', '.restore-work/data/db']:
         (project / directory).mkdir(parents=True)
         (project / directory / '.writer.lock').touch()

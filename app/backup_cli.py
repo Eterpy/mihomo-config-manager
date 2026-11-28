@@ -52,7 +52,6 @@ def finalize_preparation(destination, result):
     (destination / '.restore-proof').write_text(proof)
     (destination / '.restore-proof').chmod(0o600)
     (destination / 'manifest.json').unlink()
-    (destination / 'published').mkdir(mode=0o755)
     for path in destination.rglob('*'):
         if path.is_file():
             with path.open('rb') as stream:

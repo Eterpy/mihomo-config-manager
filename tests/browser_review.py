@@ -23,6 +23,8 @@ def check_page(page):
     same_content = False
     held_backups = []
     hold_backup = False
+    accept_backup = False
+    held_previews = []
     calls = Counter()
     errors = []
 
@@ -45,6 +47,15 @@ def check_page(page):
                 list_failures -= 1
                 return route.fulfill(status=503, json={'detail': '暂时无法读取配置'})
             return route.fulfill(json=configs)
+        if path == '/api/configs/slow/preview':
+            held_previews.append(route)
+            return
+        if path == '/api/configs/sample/preview':
+            return route.fulfill(content_type='text/plain', body='current: sample')
+        if path == '/api/backups' and method == 'POST' and accept_backup:
+            accepted = dict(job, id='accepted', status='queued')
+            jobs.insert(0, accepted)
+            return route.fulfill(status=202, json=accepted)
         if path == '/api/backups' and method == 'GET':
             if backup_list_failures:
                 backup_list_failures -= 1
@@ -65,6 +76,13 @@ def check_page(page):
     page.on('dialog', lambda dialog: dialog.accept())
     page.goto('https://fixture.test/')
     expect(page.locator('#service-status')).to_have_text('运行正常')
+    edge_status = page.locator('#edge-status')
+    expect(edge_status).to_have_text('Cloudflare 边缘撤销：未启用')
+    state['edge_revocation'] = dict(enabled=True, pending=2, overdue=True)
+    page.locator('#refresh').click()
+    expect(edge_status).to_have_text('有 2 个已撤销的链接尚未同步到 Cloudflare 拦截名单')
+    state['edge_revocation'].update(pending=0, overdue=False)
+    expect(edge_status).to_have_text('Cloudflare 边缘撤销：正常')
     page.locator('#backup-new').click()
     password = 'example-password-first'
     page.locator('#backup-password').fill(password)
@@ -126,6 +144,59 @@ def check_page(page):
     jobs[:] = [job]
     page.locator('#backup-refresh').click()
     expect(rows).to_have_count(1)
+
+    # A 202 must start polling even if its very first follow-up list read fails.
+    accept_backup = True
+    backup_list_failures = 1
+    page.locator('#backup-new').click()
+    page.locator('#backup-password').fill(password)
+    confirm.fill(password)
+    submit.click()
+    expect(list_error).to_have_text('备份列表暂不可用')
+    expect(page.locator('#backup-new')).to_be_disabled()
+    expect(rows).to_have_count(2)
+    expect(rows.first).to_contain_text('等待处理')
+    download = rows.last.get_by_role('link')
+    download.focus()
+    original_download = download.element_handle()
+    jobs[0]['status'] = 'encrypting'
+    expect(rows.first).to_contain_text('加密中')
+    expect(download).to_be_focused()
+    jobs[0]['status'] = 'ready'
+    expect(rows.first).to_contain_text('已完成')
+    expect(download).to_be_focused()
+    assert original_download.evaluate('el => el === document.activeElement')
+    expect(page.locator('#backup-new')).to_be_enabled()
+    jobs[:] = [job]
+    accept_backup = False
+
+    # Deliver A only after B has been displayed and closed. Then drain the
+    # microtasks in A's click handler before asserting the final dialog state.
+    configs.append(dict(item, id='slow', name='慢响应'))
+    page.locator('#refresh').click()
+    slow = page.locator('.config-card[data-id="slow"] [data-action=preview]')
+    with page.expect_request('**/api/configs/slow/preview'):
+        slow.click()
+    page.locator('.config-card[data-id="sample"] [data-action=preview]').click()
+    expect(page.locator('#preview-content')).to_have_text('current: sample')
+    page.locator('#preview-dialog [data-close]').click()
+    expect(page.locator('#preview-dialog')).to_be_hidden()
+    # Track consumption of the delayed body, not just receipt of its headers.
+    page.evaluate("""() => {
+        const text = Response.prototype.text;
+        Response.prototype.text = async function() {
+            const result = await text.call(this);
+            if (this.url.endsWith('/slow/preview')) setTimeout(() => { window.slowPreviewDone = true; }, 0);
+            return result;
+        };
+    }""")
+    held_previews.pop().fulfill(content_type='text/plain', body='stale: slow')
+    page.wait_for_function('window.slowPreviewDone')
+    expect(page.locator('#preview-dialog')).to_be_hidden()
+    expect(page.locator('#preview-content')).to_have_text('current: sample')
+    configs.pop()
+    page.locator('#refresh').click()
+    expect(page.locator('.config-card')).to_have_count(1)
 
     page.locator('[data-action=history]').click()
     page.locator('#history-dialog').get_by_role('button', name='预览').first.click()
@@ -203,6 +274,20 @@ def check_page(page):
     held_backups.pop().fulfill(json=dict(items=jobs, used_bytes=50, quota_bytes=100, max_bytes=100))
     expect(page.locator('#service-status')).to_have_text('运行正常')
     expect(page.locator('#upload-top')).to_be_enabled()
+
+    # A fresh tab has no accepted POST or cached job to trigger polling.
+    job['status'] = 'encrypting'
+    backup_list_failures = 1
+    before = calls.copy()
+    page.reload()
+    expect(page.locator('#backup-list-error')).to_have_text('备份列表暂不可用')
+    expect(page.locator('#backup-new')).to_be_disabled()
+    expect(page.locator('#backup-list')).to_contain_text('加密中')
+    expect(page.locator('#backup-list-error')).to_be_empty()
+    assert calls['/api/backups', 'GET'] >= before['/api/backups', 'GET'] + 2
+    job['status'] = 'ready'
+    expect(page.locator('#backup-list')).to_contain_text('已完成')
+    expect(page.locator('#backup-new')).to_be_enabled()
 
     # Start without cached configurations. Healthy status polls cannot mask a list outage.
     job['status'] = 'encrypting'

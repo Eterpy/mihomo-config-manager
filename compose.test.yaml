@@ -2,27 +2,29 @@
 services:
   init:
     build: {context: ., target: test}
-    image: yaml-config-manager-test:0.4.1
+    image: yaml-config-manager-test:0.5.0
     user: "0:0"
     command: [python, -m, tests.container_setup]
     network_mode: none
     volumes:
       - test-data:/data
-      - test-published:/data/published
+      - test-published:/published
+      - test-state:/state
       - test-fixtures:/fixtures
     read_only: true
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     security_opt: [no-new-privileges:true]
   admin:
-    image: yaml-config-manager-test:0.4.1
+    image: yaml-config-manager-test:0.5.0
     user: "10001:10001"
     command: [uvicorn, "tests.test_server:create_test_app", --factory, --host, "0.0.0.0", --port, "8000", --workers, "1", --no-access-log, --no-proxy-headers, --no-server-header]
     depends_on:
       init: {condition: service_completed_successfully}
     volumes:
       - test-data:/data
-      - test-published:/data/published
+      - test-published:/published
+      - test-state:/state
       - test-fixtures:/fixtures:ro
     read_only: true
     tmpfs: ["/tmp:size=128m,mode=1777"]
@@ -57,7 +59,7 @@ services:
       timeout: 5s
       retries: 15
   runner:
-    image: yaml-config-manager-test:0.4.1
+    image: yaml-config-manager-test:0.5.0
     user: "10001:10001"
     command: [python, -m, pytest, -q, -p, "no:cacheprovider", -m, container]
     depends_on:
@@ -73,6 +75,7 @@ services:
     security_opt: [no-new-privileges:true]
     mem_limit: 256m
 volumes:
+  test-state:
   test-data:
   test-published:
   test-fixtures:

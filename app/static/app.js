@@ -104,7 +104,7 @@ function updateControls() {
 }
 let configGeneration = 0, statusGeneration = 0;
 let listLoaded = false, listError = null, statusError = null, serviceState = null;
-let maxUploadBytes, backupActive = false, pollTimer, polling = false;
+let maxUploadBytes, backupActive = false, backupListFailed = false, pollTimer, polling = false;
 
 function showAvailability() {
   const loggedIn = $("#login-notice").hidden;
@@ -134,7 +134,7 @@ function needsConfigRefresh() {
 }
 function schedulePoll() {
   if (pollTimer || polling || !$("#login-notice").hidden) return;
-  if (!(backupActive || needsConfigRefresh() || serviceState?.snapshotting || statusError)) return;
+  if (!(backupActive || backupListFailed || serviceState?.edge_revocation?.pending || needsConfigRefresh() || serviceState?.snapshotting || statusError)) return;
   pollTimer = setTimeout(async () => {
     pollTimer = null;
     if (!$("#login-notice").hidden) return;
@@ -143,7 +143,7 @@ function schedulePoll() {
       await Promise.all([
         loadStatus(),
         needsConfigRefresh() && loadConfigs(),
-        backupActive && loadBackups()
+        (backupActive || backupListFailed) && loadBackups()
       ]);
     } finally {
       polling = false;
@@ -176,6 +176,11 @@ async function loadStatus() {
     const state = await api("/api/status").then(r => r.json());
     if (generation !== statusGeneration) return;
     serviceState = state;
+    const edge = state.edge_revocation;
+    const label = !edge?.enabled ? "未启用" : edge.pending ? `待同步 ${edge.pending} 条` : "正常";
+    $("#edge-status").textContent = edge?.overdue
+      ? `有 ${edge.pending} 个已撤销的链接尚未同步到 Cloudflare 拦截名单`
+      : `Cloudflare 边缘撤销：${label}`;
     statusError = null;
     maxUploadBytes = state.max_upload_bytes;
     if (!$("#login-notice").hidden) {
@@ -229,6 +234,25 @@ async function copySubscription(base) {
     $("#link-value").select();
   }
 }
+let previewGeneration = 0;
+async function showPreview(path, title, session = null) {
+  const generation = ++previewGeneration;
+  const current = () => generation === previewGeneration &&
+    (!session || ($("#history-dialog").open && historySession === session));
+  try {
+    const response = await api(path);
+    const content = await response.text();
+    if (!current()) return;
+    $("#preview-content").textContent = content;
+    $("#preview-title").textContent = title;
+    if (!$("#preview-dialog").open) $("#preview-dialog").showModal();
+  } catch (error) {
+    if (!current()) return;
+    if (session) historyFeedback(session, error.message, true);
+    else notify(error.message, true);
+  }
+}
+$("#preview-dialog").addEventListener("close", () => { previewGeneration++; });
 async function action(type, config) {
   const base = `/api/configs/${config.id}`;
   const revision = new URLSearchParams({expected_updated_at: config.updated_at});
@@ -237,8 +261,7 @@ async function action(type, config) {
   } else if (type === "history") {
     await showHistory(config);
   } else if (type === "preview") {
-    const response = await api(`${base}/preview`);
-    $("#preview-content").textContent = await response.text(); $("#preview-title").textContent = config.name; $("#preview-dialog").showModal();
+    await showPreview(`${base}/preview`, config.name);
   } else if (type === "replace") {
     replacement = config; $("#replace-input").click();
   } else if (type === "rename") {
@@ -494,14 +517,8 @@ async function refreshHistory(session) {
     const preview = document.createElement("button"); preview.textContent = "预览";
     preview.onclick = async () => {
       historyFeedback(session);
-      try {
-        const r = await api(`/api/configs/${config.id}/versions/${item.version}/preview`);
-        const content = await r.text();
-        if (!dialog.open || historySession !== session) return;
-        $("#preview-content").textContent = content;
-        $("#preview-title").textContent = `${config.name} · 版本 ${item.version}`;
-        $("#preview-dialog").showModal();
-      } catch (error) { historyFeedback(session, error.message, true); }
+      await showPreview(`/api/configs/${config.id}/versions/${item.version}/preview`,
+        `${config.name} · 版本 ${item.version}`, session);
     };
     row.append(preview);
     if (!item.is_current && item.sha256 === current.sha256) {
@@ -544,6 +561,75 @@ async function refreshHistory(session) {
 }
 let backupGeneration = 0;
 const backupDeleteErrors = new Map();
+const backupLabels = {queued:"等待处理",snapshotting:"创建快照",encrypting:"加密中",ready:"已完成",failed:"创建失败",unregistered:"未登记的备份文件"};
+const backupReasons = {quota_exceeded:"超出备份配额，请删除旧备份",too_large:"超过单次备份上限",disk_space:"磁盘空间不足",storage_error:"存储读写失败",interrupted:"任务已中断",archive_missing:"归档缺失",archive_corrupt:"归档校验失败"};
+function backupRow(item) {
+  const row = document.createElement("article"); row.className = "history-row";
+  const text = document.createElement("p"); text.textContent = `${new Date(item.created_at).toLocaleString()} · ${backupLabels[item.status]} · ${bytes(item.size)}${item.sha256 ? `\nSHA-256：${item.sha256}` : ""}`; row.append(text);
+  if (item.error_code || item.filename) text.append(" · ", item.filename || backupReasons[item.error_code] || "请检查存储");
+  if (item.status === "ready") { const a = document.createElement("a"); a.textContent = "下载加密备份"; a.href = `/api/backups/${item.id}/download`; a.download = ""; row.append(a); }
+  if (["ready","failed","unregistered"].includes(item.status)) {
+    const button = document.createElement("button");
+    button.textContent = "删除";
+    const feedback = document.createElement("p");
+    feedback.id = `backup-delete-error-${item.id}`;
+    if (backupDeleteErrors.has(item.id)) feedback.textContent = backupDeleteErrors.get(item.id);
+    else feedback.setAttribute("role", "alert");
+    button.onclick = async () => {
+      if (!confirm("删除服务器上的这份备份？已下载的副本不受影响。")) return;
+      backupDeleteErrors.delete(item.id);
+      feedback.textContent = "";
+      feedback.setAttribute("role", "alert");
+      try {
+        await api(`/api/backups/${item.id}`, {method: "DELETE"});
+        await loadBackups();
+      } catch (error) {
+        const current = document.getElementById(feedback.id);
+        if (current) {
+          backupDeleteErrors.set(item.id, error.message);
+          current.textContent = error.message;
+          current.scrollIntoView({block: "nearest"});
+        }
+      }
+    };
+    row.append(button, feedback);
+  }
+  return row;
+}
+
+let previousBackups = new Map();
+function renderBackups(items) {
+  const list = $("#backup-list");
+  const next = new Map();
+  let cursor = list.firstElementChild;
+  for (const item of items) {
+    const previous = previousBackups.get(item.id);
+    let row = previous?.row;
+    if (!previous || JSON.stringify(previous.item) !== JSON.stringify(item)) {
+      const oldFocus = row?.contains(document.activeElement) ? document.activeElement.localName : null;
+      row = backupRow(item);
+      if (previous) {
+        if (cursor === previous.row) cursor = row;
+        previous.row.replaceWith(row);
+        if (oldFocus) row.querySelector(oldFocus)?.focus({preventScroll: true});
+      }
+    }
+    if (row !== cursor) {
+      const focus = row.contains(document.activeElement) ? document.activeElement : null;
+      list.insertBefore(row, cursor);
+      focus?.focus({preventScroll: true});
+    }
+    cursor = row.nextElementSibling;
+    next.set(item.id, {item, row});
+  }
+  for (const [id, previous] of previousBackups) {
+    if (!next.has(id)) {
+      previous.row.remove();
+      backupDeleteErrors.delete(id);
+    }
+  }
+  previousBackups = next;
+}
 async function loadBackups() {
   const generation = ++backupGeneration;
 
@@ -553,42 +639,8 @@ async function loadBackups() {
     const listError = $("#backup-list-error");
     if (listError.textContent) listError.textContent = "";
     $("#backup-quota").textContent = `已用 ${bytes(used_bytes)} / 上限 ${bytes(quota_bytes)} · 单次上限 ${bytes(max_bytes)}`;
-    const list = $("#backup-list"); list.replaceChildren();
-    const labels = {queued:"等待处理",snapshotting:"创建快照",encrypting:"加密中",ready:"已完成",failed:"创建失败",unregistered:"未登记的备份文件"};
-    const reasons = {quota_exceeded:"超出备份配额，请删除旧备份",too_large:"超过单次备份上限",disk_space:"磁盘空间不足",storage_error:"存储读写失败",interrupted:"任务已中断",archive_missing:"归档缺失",archive_corrupt:"归档校验失败"};
-    for (const item of items) {
-      const row = document.createElement("article"); row.className = "history-row";
-      const text = document.createElement("p"); text.textContent = `${new Date(item.created_at).toLocaleString()} · ${labels[item.status]} · ${bytes(item.size)}${item.sha256 ? `\nSHA-256：${item.sha256}` : ""}`; row.append(text);
-      if (item.error_code || item.filename) text.append(" · ", item.filename || reasons[item.error_code] || "请检查存储");
-      if (item.status === "ready") { const a = document.createElement("a"); a.textContent = "下载加密备份"; a.href = `/api/backups/${item.id}/download`; a.download = ""; row.append(a); }
-      if (["ready","failed","unregistered"].includes(item.status)) {
-        const button = document.createElement("button");
-        button.textContent = "删除";
-        const feedback = document.createElement("p");
-        feedback.id = `backup-delete-error-${item.id}`;
-        if (backupDeleteErrors.has(item.id)) feedback.textContent = backupDeleteErrors.get(item.id);
-        else feedback.setAttribute("role", "alert");
-        button.onclick = async () => {
-          if (!confirm("删除服务器上的这份备份？已下载的副本不受影响。")) return;
-          backupDeleteErrors.delete(item.id);
-          feedback.textContent = "";
-          feedback.setAttribute("role", "alert");
-          try {
-            await api(`/api/backups/${item.id}`, {method: "DELETE"});
-            await loadBackups();
-          } catch (error) {
-            const current = document.getElementById(feedback.id);
-            if (current) {
-              backupDeleteErrors.set(item.id, error.message);
-              current.textContent = error.message;
-              current.scrollIntoView({block: "nearest"});
-            }
-          }
-        };
-        row.append(button, feedback);
-      }
-      list.append(row);
-    }
+    renderBackups(items);
+    backupListFailed = false;
     const wasActive = backupActive;
     backupActive = items.some(i => !["ready","failed","unregistered"].includes(i.status));
     $("#backup-new").disabled = backupActive || !$("#login-notice").hidden;
@@ -596,6 +648,8 @@ async function loadBackups() {
     schedulePoll();
   } catch (error) {
     if (generation === backupGeneration) {
+      backupListFailed = true;
+      $("#backup-new").disabled = true;
       const listError = $("#backup-list-error");
       if (listError.textContent !== error.message) listError.textContent = error.message;
       schedulePoll();
@@ -622,6 +676,13 @@ $("#backup-form").onsubmit = async e => {
   }
   let body = JSON.stringify({password:$("#backup-password").value});
   $("#backup-dialog").close(); $("#backup-form").reset();
-  try { await api("/api/backups", {method:"POST",headers:{"Content-Type":"application/json"},body}); await loadBackups(); } catch (error) { $("#backup-create-error").textContent = error.message; } finally {body=null;}
+  try {
+    await api("/api/backups", {method:"POST", headers:{"Content-Type":"application/json"}, body});
+    // Acceptance is enough to start tracking, even when the first list read fails.
+    backupActive = true;
+    $("#backup-new").disabled = true;
+    await loadBackups();
+  } catch (error) { $("#backup-create-error").textContent = error.message; }
+  finally { body = null; }
 };
 loadBackups();

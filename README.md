@@ -10,6 +10,7 @@ A self-hosted YAML configuration manager with version history, encrypted backups
 - 按原始字节保存 YAML，保留注释、BOM 和换行格式；更新内容保持订阅 URL 不变。
 - 每份配置使用独立的 256 位随机 Token，支持启停、撤销旧 Token、删除。
 - 当前版本与可配置数量的历史版本；回滚生成新版本，保持当前 Token 和启停状态。
+- 独立公开目录与 Token 见证可阻止数据快照回退后重新发布已撤销的链接。整机回退后，可选 Cloudflare Worker 继续拦截已同步的管理端重置和删除记录。
 - 手动加密备份、下载与离线恢复；恢复自动换新全部订阅 Token。
 - 中文响应式界面，浅色、深色和跟随系统主题，无外部前端资源。
 
@@ -95,6 +96,7 @@ sudo sh scripts/backup.sh resume    # 恢复中断后续作
 | 文档 | 内容 |
 |---|---|
 | [部署指南](docs/deployment.md) | 主机要求、Access、环境变量、启动、Tunnel 与上线验收 |
+| [边缘撤销指南](docs/edge.md) | 可选 Worker、同步状态、整机回退与下线旧服务器 |
 | [运维指南](docs/operations.md) | 日常检查、一致性与故障恢复、升级回退、排障 |
 | [备份与恢复](docs/backup-restore.md) | 备份策略、同机恢复、迁移、演练与故障对照 |
 | [接口说明](docs/api.md) | 认证要求、管理 API、错误码与公开订阅端 |

@@ -5,7 +5,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from tests.helpers import TestKeys
 
-for name, mode in [("/data", 0o700), ("/data/private", 0o700), ("/data/db", 0o700), ("/data/published", 0o755), ("/fixtures", 0o755)]:
+for name, mode in [("/data", 0o700), ("/data/private", 0o700), ("/data/db", 0o700), ("/published", 0o755), ("/state", 0o700), ("/fixtures", 0o755)]:
     path = Path(name)
     path.mkdir(exist_ok=True, parents=True)
     os.chown(path, 10001, 10001)

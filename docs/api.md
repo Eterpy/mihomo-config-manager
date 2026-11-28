@@ -44,7 +44,7 @@
 | GET | `/api/configs/{id}/versions/{version}/preview` | — | 该版本原始内容 |
 | POST | `/api/configs/{id}/versions/{version}/rollback` | JSON：`{"expected_current_version": 2}` | 配置对象；当前版本已变化或目标就是当前版本时返回 409；目标版本内容与当前版本相同且当前私有文件完整时返回 409、`code=unchanged` |
 | GET | `/api/backups` | — | `items`、`used_bytes`、`quota_bytes`、`max_bytes` |
-| POST | `/api/backups` | JSON：`{"password": "16–256 个字符"}` | 202，备份任务对象 |
+| POST | `/api/backups` | JSON：`{"password": "16–256 个字符的单行密码"}` | 202，备份任务对象 |
 | GET | `/api/backups/{id}` | — | 备份任务对象 |
 | GET / HEAD | `/api/backups/{id}/download` | 可选 `Range`、`If-Range` | 完整文件 200，单段范围 206，无法满足范围 416；HEAD 仅返回响应头。归档未完成、缺失或 SHA-256 不符时返回 409 |
 | DELETE | `/api/backups/{id}` | — | 204；任务进行中时返回 409 |
@@ -79,6 +79,8 @@ API 错误返回 `detail`。文件名按解码后的字符数计，最长 255 �
 | 428 | 仅缺少版本或修改时间前置条件。配置 ID 等字段同时不合法时返回 422 |
 | 429 | 已有上传或备份任务在执行 |
 | 503 | 认证公钥暂不可用、存储需要恢复或正在创建快照 |
+
+`GET /api/status` 的 `edge_revocation` 对象包含 `enabled`、待同步数量 `pending`、是否已有条目等待超过两分钟 `overdue`、本次运行最近成功时间 `last_success_at` 和不含凭据的 `last_error`。只有配置的签名推送端点会收到摘要。
 
 ## OpenAPI 与健康检查
 

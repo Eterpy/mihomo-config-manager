@@ -13,7 +13,12 @@ def test_compose_isolation():
     services = yaml.safe_load(path.read_text())["services"]
     assert services["admin"]["ports"] == ["127.0.0.1:18081:8000"]
     assert services["public"]["ports"] == ["127.0.0.1:18080:8080"]
+    mounts = {v["target"]: v for v in services["admin"]["volumes"]}
+    for name in ["data", "published", "state"]:
+        mount = mounts["/" + name]
+        assert mount["source"] == "./" + name and not mount["bind"]["create_host_path"]
     public = services["public"]
+    assert next(v["source"] for v in public["volumes"] if v["target"] == "/published") == "./published"
     assert "@sha256:" in public["image"]
     assert {v["target"] for v in public["volumes"]} == {"/published", "/etc/nginx/nginx.conf"}
     assert all(v["read_only"] for v in public["volumes"])

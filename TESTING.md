@@ -17,15 +17,25 @@ python3.14 -m venv .venv
 
 `backup.sh` 的控制流测试使用模拟 Docker 和真实 SQLite 核验，不等于已经运行真实容器恢复。Starlette 测试客户端可能输出 httpx 后端弃用警告，升级依赖时需要关注。
 
+## 边缘撤销
+
+在项目 Python 测试环境中，使用 Node.js 24 或更新版本：
+
+```sh
+PATH="$PWD/.venv/bin:$PATH" node --test edge/worker.test.mjs
+```
+
+覆盖 SQLite 名单幂等追加、Python 客户端签名与 Worker 验签、源站回退模拟和查询故障策略。生产服务器只需运行 Python 管理端。
+
 ## 真实 Nginx HTTP
 
-准备本机 Nginx 可执行文件后：
+准备本机 Nginx 可执行文件和 Node.js 24 或更新版本后：
 
 ```sh
 NGINX_BIN=/absolute/path/to/nginx .venv/bin/python -m tests.run_native
 ```
 
-测试使用本机 18091–18093 端口；验证 GET/HEAD、响应头、原始字节、并发替换、启停与撤销、非法路径、历史回滚和备份隔离。退出自动清理临时进程与数据。它不能验证 Docker 的 UID、挂载或内存限制。
+测试使用本机 18091–18093 端口；验证 GET/HEAD、响应头、原始字节、并发替换、启停与撤销、非法路径、历史回滚和备份隔离。还会将 Worker 的撤销响应和真实 Nginx 对缺失订阅的响应逐项比较，覆盖 GET、HEAD、响应头与正文。HTTP 用例完成后还会保持 nginx 在线，对临时数据分别执行重置、停用、删除并只换回数据快照，核对 admin 拒绝启动前后旧链接的真实 HTTP 状态。退出自动清理临时进程与数据。用同一环境变量单独运行 `pytest tests/test_restore_controller.py::test_resume_after_api_write_during_admin_start`，可在真实加密备份、管理 API 和 shell 信号的中断用例中核对真实 Nginx 对旧链接和停用链接的 GET、HEAD 均返回 404，并用同一归档中的启用配置验证 200、长度和原始内容。Docker 启停使用桩命令。
 
 ## 隔离容器验收
 
@@ -72,7 +82,7 @@ python -m tests.browser_review
 
 以下内容无法由仓库内测试验证，需要部署者在目标环境验收：
 
-- 真实 Docker 容器中的交互式恢复与中断续作（`backup.sh` 的控制流测试使用模拟 Docker）。
+- 部署主机上的中断续作及断线演练。CI 的 Linux 容器任务还会运行 `sudo python3 -m tests.linux_restore`，通过伪终端输入备份密码和确认词，验证真实恢复后的新旧链接与见证。该测试使用临时部署和宿主回环端口 18080、18081，适用于已构建对应生产镜像的独立 Linux 测试机。
 - Cloudflare Access 身份策略、Tunnel、Cache Bypass 与真实客户端的更新和撤销。
 - 宿主机端口从外部不可达、目标平台的资源限制与实际镜像系统包。
 
@@ -82,6 +92,13 @@ python -m tests.browser_review
 
 | 日期 | 环境 | 检查 | 结果 |
 |---|---|---|---|
+| 2026-11-29 | macOS，Python 3.14，Bash / dash、真实 Nginx、Chromium | 备份受理后 SQLite WAL 连续两次写入超时、失败登记重试、关闭及重启恢复 | 非容器各 324 passed、1 skipped（Linux 内存限制）。释放写锁后，无需 API 请求或重启即可登记原失败原因；任务可删除，新备份可完成。HTTP 6 passed，三类快照回退、Worker 404 对照和 Chromium 回归通过。Linux Docker 实机恢复待 CI |
+| 2026-11-29 | macOS，Python 3.14，Bash / dash、真实 Nginx、Chromium | 备份插入后 SQLite 独占锁、线程池拒绝、提交失败、整页重载后首次备份列表 503，以及 /tmp 下恢复后的有效链接对照 | 非容器各 321 passed、1 skipped（Linux 内存限制）。备份受理后完成，两种失败均无遗留任务且可重试。启用链接 GET/HEAD 均为 200、GET 内容一致，旧链接及停用链接均为 404。常规 HTTP 6 passed，三类快照回退、Worker 404 对照及 Chromium 回归通过。Linux Docker 实机恢复仍待 CI |
+| 2026-11-29 | macOS，Python 3.14，Bash / dash、真实 Nginx、Chromium | 0.5.0 恢复启动前落盘、单行密码、备份配额并发、SQLite 写锁、受理后重试、乱序预览及备份下载焦点 | 非容器各 318 passed、1 skipped（Linux 内存限制）。管理 API 停用成功后中断并续作，真实 Nginx 对旧链接和停用后的新链接均返回 404；常规 HTTP 6 passed、三类快照回退、Worker 404 对照及 Chromium 回归通过。Linux Docker 实机恢复仍待 CI |
+| 2026-11-28 | macOS，Python 3.14，Bash / dash、真实 Nginx、Node.js / workerd | 0.5.0 恢复与升级中断复验 | 非容器测试各 312 passed、1 skipped（Linux 内存限制）。用 v0.4.1 生成待完成的重置和删除，在新版清除操作记录后再次中断，重启均成功。HTTP 6 passed，三类数据回退检查及 Worker 的 GET/HEAD 404 对照通过。Docker 实机恢复待 CI |
+| 2026-11-28 | macOS，Python 3.14，Bash / dash | 0.5.0 防回退、两阶段见证、队列重放及离线恢复控制器 | 两种 shell 下非容器测试各 310 passed、1 skipped（Linux 内存限制）。本机 Nginx HTTP 6 passed，另外三种快照回退均在启动前后返回 404；Chromium 状态回归通过 |
+| 2026-11-28 | Node.js 25、Miniflare / workerd 与 SQLite | 0.5.0 边缘追加、签名、确认、超时和源站回退 | Node 测试 4 passed；本地 workerd 收到 Python 生成的签名请求，确认重复推送后仍能屏蔽回退源站上的旧文件。未部署至真实 Cloudflare 账号 |
+| 2026-11-28 | 历史标签源码、本机 SQLite | 归档兼容和发布目录迁移 | 实测 0.3.0、0.3.1、0.4.0、0.4.1 归档由 0.5.0 恢复；两个 0.4.x 版本可恢复 0.5.0 归档，也可原地升级到 0.5.0。没有 0.2.x 原始样本。本机缺少 Docker Engine，隔离容器与新增 Linux 交互恢复任务待 CI 实际运行 |
 | 2026-11-28 | macOS，Python 3.14，Bash 3.2 / dash | 0.4.1 复验修复：轮询时序、列表 503 重试、弹窗与长列表提示、历史清理及续作、不可解析挂载、可压缩备份的重新发布空间 | 非容器测试各 287 passed、1 skipped（Linux 内存限制），本机 Nginx HTTP 各 6 passed，Chromium 回归通过。Docker Engine 和真实读屏软件未验收 |
 | 2026-11-28 | macOS，Python 3.14，Bash 3.2 / dash | 0.4.1 目录校验、API 错误、归档并发、挂载冲突、启动诊断及管理页交互 | 两种 shell 下非容器测试各 283 passed、1 skipped（Linux 内存限制），本机 Nginx HTTP 各 6 passed，Chromium 回归均通过。恢复控制器使用 Docker 桩，本机缺少 Docker 引擎，未执行隔离容器验收 |
 | 2026-11-28 | macOS，Python 3.14，Bash 3.2 / dash | 0.4.0 提交前：恢复前的应用配置校验只在停服前运行（`restore`，以及 `data` 仍在原处的 `prepared` 续作），不再依赖匿名卷覆盖 `/data` | 非容器 263 passed、1 skipped（Linux 内存限制）；恢复控制器测试在两种 shell 下各 42 passed。Docker 生命周期使用桩命令，Linux 实机恢复演练待验证 |

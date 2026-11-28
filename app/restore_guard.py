@@ -2,8 +2,10 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from .database import validate_schema
@@ -24,7 +26,7 @@ def read_proof(path):
     return value
 
 
-def verify_install(root, expected_proof):
+def verify_install(root, expected_proof, published, *, clear=False):
     root = Path(root)
     expected_proof = Path(expected_proof)
     proof, database = root / '.restore-proof', root / 'db/manager.sqlite3'
@@ -50,16 +52,42 @@ def verify_install(root, expected_proof):
         if con.execute('SELECT COUNT(*) FROM operations').fetchone()[0]:
             raise ValueError('pending restore')
         allowed = {r[0] + '.yaml' for r in con.execute('SELECT token FROM configs WHERE enabled=1')}
-        published = root / 'published'
-        if published.is_symlink() or any(p.is_symlink() or not p.is_file() or p.name not in allowed for p in published.iterdir()):
-            raise ValueError('unexpected publication')
+        published = Path(published)
+        if published.resolve().is_relative_to(root.resolve()):
+            raise ValueError('publication must be external')
+        fd = os.open(published, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            names = os.listdir(fd)
+            # An interrupted atomic_copy_into can leave its unpublished UUID-hex file.
+            # In the read-only installed phase admin removes it during startup recovery.
+            for name in names:
+                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                pending = re.fullmatch(r'\.pending-[0-9a-f]{32}', name)
+                publication = re.fullmatch(r'[0-9a-f]{64}\.yaml', name) if clear else name in allowed
+                if not stat.S_ISREG(mode) or not (pending or publication):
+                    raise ValueError('unexpected publication')
+            if clear:
+                for name in names:
+                    os.unlink(name, dir_fd=fd)
+                os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         con.close()
+    return expected
 
 
 if __name__ == '__main__':
     try:
-        verify_install(Path(sys.argv[1]), Path(sys.argv[2]))
+        clear = sys.argv[1:2] == ['--clear-publication']
+        root, published, state, expected = map(Path, sys.argv[2:] if clear else sys.argv[1:])
+        fingerprint = verify_install(root, expected, published, clear=clear)
+        if clear:
+            raise SystemExit(0)
+        from .witness import Witness
+        if state.is_symlink() or not state.is_dir():
+            raise ValueError('state path')
+        Witness(state).write(fingerprint)
     except Exception:
         print('恢复状态核验失败，保持公开服务停止；请检查恢复记录和数据目录。', file=sys.stderr)
         raise SystemExit(1)

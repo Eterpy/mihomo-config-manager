@@ -11,14 +11,14 @@ action=${1:-}
 archive=${2:-}
 case "$action" in verify|restore|resume) ;; *) echo '用法：sudo sh scripts/backup.sh verify|restore /绝对路径/文件.mcmbackup；中断后使用 resume' >&2; exit 1;; esac
 [ "$(id -u)" -eq 0 ] || { echo '请用 sudo 执行。' >&2; exit 1; }
-for path in .restore-controller.lock .restore-state.tmp .restore-work .restore-work/expected-proof .restore-state data data.before-restore; do
+for path in .restore-controller.lock .restore-state.tmp .restore-work .restore-work/expected-proof .restore-state data data.before-restore published state state/token-witness.json; do
     [ ! -L "$path" ] || { echo '拒绝符号链接恢复路径。' >&2; exit 1; }
 done
 exec 8>.restore-controller.lock
 flock -n 8 || { echo "已有恢复或校验命令运行。" >&2; exit 1; }
 [ -t 0 ] || { echo '需要交互终端。' >&2; exit 1; }
 [ ! -L .restore-work ] && [ ! -L .restore-state ] && [ ! -L data ] || exit 1
-image=yaml-config-manager-admin:0.4.1
+image=yaml-config-manager-admin:0.5.0
 work="$project_dir/.restore-work"
 journal_prefix=v2:
 old_dir=
@@ -196,31 +196,44 @@ if [ "$state" = prepared ]; then
     sync
     state=old_moved
 fi
+guard_install() {
+    publication_mode=,readonly
+    if [ "${1:-}" = --clear-publication ]; then publication_mode=; fi
+    docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --memory 512m --pids-limit 32 --mount "type=bind,src=$project_dir/data,dst=/data,readonly" --mount "type=bind,src=$project_dir/published,dst=/published$publication_mode" --mount "type=bind,src=$project_dir/state,dst=/state" --mount "type=bind,src=$work,dst=/restore-control,readonly" "$image" python -m app.restore_guard "$@" /data /published /state /restore-control/expected-proof
+}
+if [ "$state" = old_moved ] || [ "$state" = installed ]; then
+    for directory in published state; do
+        if [ ! -d "$directory" ]; then
+            mkdir -m 700 "$directory"
+            chown 10001:10001 "$directory"
+        fi
+    done
+    chmod 755 published
+    chmod 700 state
+fi
 if [ "$state" = old_moved ]; then
-    if [ ! -d data ]; then mv "$work/data" data; fi
+    if [ ! -d data ]; then mv "$work/data" data; sync; fi
+    # Verify the installed database before removing any old public copies.
+    guard_install --clear-publication
     journal installed
     sync
 fi
-if [ "$state" = started ]; then
-    # The live database can legitimately change after admin starts. Bind resume to
-    # the original installation, without comparing its mutable token fingerprint.
-    [ -f data/.restore-proof ] && [ ! -L data/.restore-proof ] && [ -f "$work/expected-proof" ] &&
-        cmp -s data/.restore-proof "$work/expected-proof" || { echo '恢复安装标识不匹配。' >&2; exit 1; }
-    docker compose up -d --wait admin
-else
-    # Never infer that an existing data directory belongs to this restore.
-    # A stale journal or a manually moved old directory must not revive old tokens.
-    if ! docker run --rm --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --memory 512m --pids-limit 32 --mount "type=bind,src=$project_dir/data,dst=/data,readonly" --mount "type=bind,src=$work,dst=/restore-control,readonly" "$image" python -m app.restore_guard /data /restore-control/expected-proof; then
+if [ "$state" != started ]; then
+    if ! guard_install; then
         echo '恢复数据与准备阶段不匹配，禁止启动订阅服务。' >&2
         exit 1
     fi
     sh scripts/init-data.sh
-    if ! docker compose up -d --wait admin; then
-        docker compose stop admin public
-        echo '管理端恢复失败，公开服务保持停止。修复后运行 resume。' >&2
-        exit 1
-    fi
+    # From this durable boundary onwards admin may accept writes. Its initial
+    # fingerprint must never be reapplied, even if compose up is interrupted.
     journal started
+fi
+[ -f data/.restore-proof ] && [ ! -L data/.restore-proof ] && [ -f "$work/expected-proof" ] &&
+    cmp -s data/.restore-proof "$work/expected-proof" || { echo '恢复安装标识不匹配。' >&2; exit 1; }
+if ! docker compose up -d --wait admin; then
+    docker compose stop admin public
+    echo '管理端恢复失败，公开服务保持停止。修复后运行 resume。' >&2
+    exit 1
 fi
 if ! docker compose up -d --wait public; then
     docker compose stop public

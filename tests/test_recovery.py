@@ -207,7 +207,7 @@ def test_snapshot_before_deletion_reports_old_database(settings, source, tmp_pat
     store.change(item['id'], 'delete')
     store.close()
     saved.replace(store.db.path)
-    with pytest.raises(MissingDatabase, match='数据库可能比磁盘.*加密备份恢复'):
+    with pytest.raises(MissingDatabase, match='Token 变更记录不一致.*加密备份恢复'):
         Store(settings)
     assert not (store.private / item['id']).exists()
     assert not list(store.published.iterdir())

@@ -113,7 +113,7 @@ def create_app(settings=None, verifier=None):
             await asyncio.to_thread(app.state.backups.close)
             await asyncio.to_thread(app.state.store.close)
 
-    app = FastAPI(title="YAML Config Manager", version="0.4.1", lifespan=lifespan, docs_url=None, redoc_url=None,
+    app = FastAPI(title="YAML Config Manager", version="0.5.0", lifespan=lifespan, docs_url=None, redoc_url=None,
                   telemetry={"auto_configure": False, "tracing": False, "metrics": False, "logs": False, "operation_spans": False})
     app.state.settings = settings
     app.state.csrf = csrf
@@ -160,7 +160,8 @@ def create_app(settings=None, verifier=None):
     @app.get("/api/status")
     async def status():
         store = app.state.store
-        return {"ready": store.ready and not store.failed, "max_upload_bytes": settings.max_upload_bytes, "history_versions": settings.history_versions, "snapshotting": store.snapshotting}
+        return {"ready": store.ready and not store.failed, "max_upload_bytes": settings.max_upload_bytes, "history_versions": settings.history_versions, "snapshotting": store.snapshotting,
+                "edge_revocation": await asyncio.to_thread(store.edge.status)}
 
     @app.get("/api/configs", response_model=list[ConfigView])
     async def configs():
@@ -264,7 +265,7 @@ def create_app(settings=None, verifier=None):
 
     @app.post("/api/backups", status_code=202)
     async def backup_create(values: BackupCreate):
-        return app.state.backups.create(values.password.get_secret_value())
+        return await asyncio.to_thread(app.state.backups.create, values.password.get_secret_value())
 
     @app.get("/api/backups")
     async def backups():

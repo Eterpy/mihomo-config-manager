@@ -15,7 +15,7 @@ from tests.helpers import TestKeys
 def main():
     keys = TestKeys()
     with tempfile.TemporaryDirectory(prefix="mcm-preview-") as directory:
-        settings = Settings(Path(directory), "test.cloudflareaccess.com", "test-aud", admin_hostname="127.0.0.1:18089", public_base_url="https://cfg.example.invalid", admin_scheme="http")
+        settings = Settings(Path(directory) / "data", "test.cloudflareaccess.com", "test-aud", admin_hostname="127.0.0.1:18089", public_base_url="https://cfg.example.invalid", admin_scheme="http")
         store = Store(settings)
         source = Path(directory) / "fixture.yaml"
         examples = [("日常使用", "daily.yaml", "日常浏览与工作使用的主要配置", True), ("家庭网络", "home.yml", "家中设备共用的网络配置", True), ("测试配置", "testing.yaml", "保留用于验证新规则", False)]

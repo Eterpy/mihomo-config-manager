@@ -51,9 +51,9 @@ def test_backup_restore(upload, client, application, settings, tmp_path):
     assert download.content == path.read_bytes()
     assert 'no-store' in download.headers['cache-control']
     assert b'proxies' not in download.content and PASSWORD.encode() not in download.content
-    info = prepare(path, tmp_path / 'restored', PASSWORD, 1024**3)
+    info = prepare(path, tmp_path / 'new-host/data', PASSWORD, 1024**3)
     assert info['configs'] == 1
-    restored = Store(replace(settings, data_dir=tmp_path / 'restored'))
+    restored = Store(replace(settings, data_dir=tmp_path / 'new-host/data', published_dir=None, state_dir=None))
     try:
         new = restored.list()[0]
         assert restored.subscription_url(new['id']) != link(client, item)
@@ -82,8 +82,8 @@ def test_restore_republishes_enabled_bytes_after_unpacking(upload, client, appli
     archive_size = finish(client, ident)['size']
     destination = tmp_path / 'restored'
     prepare(application.state.backups.root / (ident + '.mcmbackup'), destination, PASSWORD, 1024**3)
-    assert not list((destination / 'published').iterdir())
-    store = Store(replace(settings, data_dir=destination))
+    assert not (destination / 'published').exists()
+    store = Store(replace(settings, data_dir=destination, published_dir=tmp_path / 'restored-public', state_dir=tmp_path / 'restored-state'))
     try:
         published, = store.published.iterdir()
         assert published.stat().st_size == enabled['size'] > 2 * archive_size
@@ -95,6 +95,254 @@ def test_backup_auth_and_password(client):
     assert client.post('/api/backups', json={'password': 'short'}).status_code == 422
     assert client.post('/api/backups', json={'password': PASSWORD}, headers={'Origin': 'https://evil.test'}).status_code == 403
     assert client.get('/api/backups', headers={'Cf-Access-Jwt-Assertion': 'bad'}).status_code == 401
+
+
+@pytest.mark.parametrize('separator', ['\n', '\r', '\r\n'])
+def test_multiline_password_rejected_before_creating_job(client, separator):
+    password = PASSWORD + separator + 'second line'
+    response = client.post('/api/backups', json={'password': password})
+    assert response.status_code == 422
+    assert PASSWORD not in response.text
+    assert client.get('/api/backups').json()['items'] == []
+
+
+def test_status_responds_while_backup_insert_waits_for_sqlite(client, application, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    import threading
+
+    db = application.state.store.db
+    connect = db.connect
+    inserting = threading.Event()
+
+    @contextmanager
+    def traced_connect():
+        with connect() as con:
+            con.set_trace_callback(lambda sql: inserting.set() if sql.startswith('INSERT INTO backup_jobs') else None)
+            yield con
+
+    monkeypatch.setattr(db, 'connect', traced_connect)
+    with connect() as blocker, ThreadPoolExecutor() as requests:
+        blocker.execute('BEGIN IMMEDIATE')
+        create = requests.submit(client.post, '/api/backups', json={'password': PASSWORD})
+        try:
+            assert inserting.wait(3)
+            status = requests.submit(client.get, '/api/status')
+            assert status.result(timeout=2).json()['ready']
+            assert not create.done()
+        finally:
+            blocker.rollback()
+        assert create.result(timeout=3).status_code == 202
+
+
+def test_postcommit_exclusive_lock_does_not_strand_backup(client, application, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    import threading
+
+    db = application.state.store.db
+    connect = db.connect
+    inserted, locked = threading.Event(), threading.Event()
+    with connect() as con:
+        # Use SQLite's rollback journal so BEGIN EXCLUSIVE also blocks readers.
+        assert con.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
+
+    @contextmanager
+    def pause_after_insert():
+        statements = []
+        with connect() as con:
+            con.set_trace_callback(statements.append)
+            yield con
+        if any(sql.startswith('INSERT INTO backup_jobs') for sql in statements):
+            inserted.set()
+            assert locked.wait(3)
+
+    monkeypatch.setattr(db, 'connect', pause_after_insert)
+    with ThreadPoolExecutor() as requests, connect() as blocker:
+        creation = requests.submit(client.post, '/api/backups', json={'password': PASSWORD})
+        try:
+            assert inserted.wait(3)
+            blocker.execute('BEGIN EXCLUSIVE')
+            locked.set()
+            response = creation.result(timeout=2)
+            assert response.status_code == 202
+            job = response.json()
+            assert job['status'] == 'queued' and job['size'] == 0 and job['sha256'] is None
+        finally:
+            locked.set()
+            blocker.rollback()
+    assert finish(client, job['id'])['status'] == 'ready'
+    assert [r['status'] for r in client.get('/api/backups').json()['items']] == ['ready']
+
+
+@pytest.mark.parametrize('failure', ['submit', 'commit'])
+def test_rejected_backup_has_no_queued_record_or_worker(client, application, monkeypatch, failure):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    backups = application.state.backups
+    db = backups.store.db
+    connect = db.connect
+    submit = backups.pool.submit
+    futures = []
+
+    def submit_job(*args):
+        if failure == 'submit':
+            raise RuntimeError('executor unavailable')
+        future = submit(*args)
+        futures.append(future)
+        return future
+
+    @contextmanager
+    def fail_commit():
+        with connect() as con:
+            yield con
+            raise sqlite3.OperationalError('commit failed')
+
+    with monkeypatch.context() as patch:
+        run = Mock()
+        patch.setattr(backups.pool, 'submit', submit_job)
+        patch.setattr(backups, 'run', run)
+        if failure == 'commit':
+            patch.setattr(db, 'connect', fail_commit)
+        assert client.post('/api/backups', json={'password': PASSWORD}).status_code == 503
+        for future in futures:
+            future.result(timeout=2)
+        run.assert_not_called()
+
+    assert client.get('/api/backups').json()['items'] == []
+    retry = client.post('/api/backups', json={'password': PASSWORD})
+    assert retry.status_code == 202 and finish(client, retry.json()['id'])['status'] == 'ready'
+
+
+def test_accepted_backup_records_failure_after_two_wal_write_timeouts(client, application, monkeypatch):
+    import threading
+
+    backups = application.state.backups
+    update = backups.update
+    before_snapshot = threading.Event()
+    locked = threading.Event()
+    retrying = threading.Event()
+    timed_out = []
+
+    def observed_update(ident, state, **values):
+        if state == 'snapshotting':
+            before_snapshot.set()
+            assert locked.wait(3)
+        if state == 'failed' and timed_out == ['snapshotting', 'failed']:
+            retrying.set()
+        try:
+            update(ident, state, **values)
+        except sqlite3.OperationalError as exc:
+            assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            timed_out.append(state)
+            raise
+
+    monkeypatch.setattr(backups, 'update', observed_update)
+    created = client.post('/api/backups', json={'password': PASSWORD})
+    assert created.status_code == 202
+    ident = created.json()['id']
+    with backups.store.db.connect() as blocker:
+        assert blocker.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+        assert before_snapshot.wait(3)
+        blocker.execute('BEGIN IMMEDIATE')
+        locked.set()
+        try:
+            # Use the production 5-second busy timeout for both writes.
+            assert retrying.wait(15)
+            assert timed_out == ['snapshotting', 'failed']
+            assert not list(backups.root.glob('.work-*'))
+            assert client.get('/api/backups').json()['items'][0]['status'] == 'queued'
+            assert client.post('/api/backups', json={'password': PASSWORD}).status_code == 429
+        finally:
+            blocker.rollback()
+
+    # No request or restart is needed to repair the row.
+    backups.pool.submit(lambda: None).result(timeout=4)
+    failed = client.get('/api/backups/' + ident).json()
+    assert (failed['status'], failed['error_code']) == ('failed', 'storage_error')
+    assert client.delete('/api/backups/' + ident).status_code == 204
+    another = client.post('/api/backups', json={'password': PASSWORD})
+    assert another.status_code == 202 and finish(client, another.json()['id'])['status'] == 'ready'
+
+
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_failure_record_retries_preserve_reason_and_stop_on_shutdown(client, application, monkeypatch, shutdown):
+    import threading
+    from app.backups import Backups, BackupFailure
+
+    backups = application.state.backups
+    update = backups.update
+    retrying = threading.Event()
+    attempts = []
+
+    def unavailable(ident, state, **values):
+        if state == 'snapshotting':
+            raise BackupFailure('quota_exceeded')
+        if state == 'failed':
+            attempts.append(values['error_code'])
+            if len(attempts) >= 2:
+                retrying.set()
+            if shutdown or len(attempts) <= 2:
+                raise sqlite3.OperationalError('injected write failure')
+        update(ident, state, **values)
+
+    monkeypatch.setattr(backups, 'update', unavailable)
+    response = client.post('/api/backups', json={'password': PASSWORD})
+    assert response.status_code == 202 and retrying.wait(4)
+    ident = response.json()['id']
+    if shutdown:
+        backups.close()
+        restarted = Backups(backups.store)
+        try:
+            assert restarted.get(ident)['error_code'] == 'interrupted'
+        finally:
+            restarted.close()
+    else:
+        failed = finish(client, ident)
+        assert (failed['status'], failed['error_code']) == ('failed', 'quota_exceeded')
+        assert attempts == ['quota_exceeded'] * 3
+
+
+def test_accepted_archive_delete_during_quota_accounting(client, application, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    backups = application.state.backups
+    old = client.post('/api/backups', json={'password': PASSWORD}).json()['id']
+    assert finish(client, old)['status'] == 'ready'
+    delete, archives = backups.delete, backups.archives
+    accepted, enumerated = threading.Event(), threading.Event()
+    deleting, resume = threading.Event(), threading.Event()
+
+    def admitted_delete(ident):
+        accepted.set()
+        assert enumerated.wait(4)
+        deleting.set()
+        return delete(ident)
+
+    def paused_archives():
+        paths = archives()
+        enumerated.set()
+        assert resume.wait(4)
+        return paths
+
+    monkeypatch.setattr(backups, 'delete', admitted_delete)
+    monkeypatch.setattr(backups, 'archives', paused_archives)
+    with ThreadPoolExecutor() as requests:
+        deletion = requests.submit(client.delete, '/api/backups/' + old)
+        try:
+            assert accepted.wait(4)
+            creation = client.post('/api/backups', json={'password': PASSWORD})
+            assert creation.status_code == 202 and deleting.wait(4)
+            acquired = backups.archive_lock.acquire(blocking=False)
+            if acquired:
+                backups.archive_lock.release()
+            assert not acquired
+        finally:
+            resume.set()
+        assert deletion.result(timeout=4).status_code == 204
+    assert finish(client, creation.json()['id'])['status'] == 'ready'
 
 
 def test_snapshot_rejects_writes(upload, client, application):

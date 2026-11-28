@@ -1,6 +1,6 @@
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -19,6 +19,29 @@ class Settings:
     admin_scheme: str = "https"
     backup_max_bytes: int = 1024**3
     backup_quota_bytes: int = 2 * 1024**3
+
+    published_dir: Path | None = None
+    state_dir: Path | None = None
+    edge_revocation_url: str = ""
+    edge_revocation_secret: str = field(default="", repr=False)
+
+    def __post_init__(self):
+        data = self.data_dir
+        public = self.published_dir or data.parent / "published"
+        state = self.state_dir or data.parent / "state"
+        roots = [data, public, state]
+        if any(path.is_symlink() for path in roots):
+            raise ValueError("部署目录不能是符号链接")
+        paths = [path.resolve() for path in roots]
+        if any(a.is_relative_to(b) for i, a in enumerate(paths) for j, b in enumerate(paths) if i != j):
+            raise ValueError("data、published 和 state 必须是互相独立的目录")
+        object.__setattr__(self, "published_dir", paths[1])
+        object.__setattr__(self, "state_dir", paths[2])
+        if self.edge_revocation_url or self.edge_revocation_secret:
+            if (self.edge_revocation_url != self.public_base_url + "/__mcm/revocations"
+                    or urlsplit(self.edge_revocation_url).scheme != "https"
+                    or len(self.edge_revocation_secret.encode()) < 32):
+                raise ValueError("边缘撤销需要订阅域名下的 HTTPS 撤销接口和至少 32 字节的共享密钥")
 
     @property
     def origin(self):
@@ -64,7 +87,11 @@ class Settings:
         backup_quota = int(os.getenv("BACKUP_QUOTA_MIB", "2048"))
         if not 1 <= backup_max <= backup_quota <= 102400:
             raise ValueError("备份容量配置无效")
-        return cls(Path(os.getenv("DATA_DIR", "data")).resolve(), team, aud, host, public, size * 1024 * 1024, history, timeout, memory, backup_max_bytes=backup_max * 1048576, backup_quota_bytes=backup_quota * 1048576)
+        return cls(Path(os.getenv("DATA_DIR", "data")).absolute(), team, aud, host, public, size * 1024 * 1024, history, timeout, memory, backup_max_bytes=backup_max * 1048576, backup_quota_bytes=backup_quota * 1048576,
+                   published_dir=Path(os.environ["PUBLISHED_DIR"]) if os.getenv("PUBLISHED_DIR") else None,
+                   state_dir=Path(os.environ["STATE_DIR"]) if os.getenv("STATE_DIR") else None,
+                   edge_revocation_url=os.getenv("EDGE_REVOCATION_URL", ""),
+                   edge_revocation_secret=os.getenv("EDGE_REVOCATION_SECRET", ""))
 
 
 def valid_hostname(value):

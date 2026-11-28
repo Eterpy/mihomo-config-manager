@@ -58,7 +58,7 @@ sudo docker compose exec -T public nginx -t
 
 测试脚本使用独立 Compose 项目和临时命名卷，不加载生产 `.env`、不发布宿主机端口；退出清理自己的项目和卷。异常强制终止可能留下 `mcm-test-...` 项目，请核对名称后单独清理。
 
-初始化仅修改本项目 `data`：admin UID/GID 为 `10001:10001`，数据库和私有目录 700、文件 600；published 目录 755、文件 644。public UID/GID 为 `101:101`，只读挂载 published。不要使用 `chmod 777`，不要在服务运行时重新初始化权限。
+初始化本项目的 `data/`、`published/` 和 `state/`。Compose 固定设置 `PUBLISHED_DIR=/published`、`STATE_DIR=/state`；直接运行时默认取数据目录的同级目录。这三个目录必须互相独立。admin UID/GID 为 `10001:10001`，状态目录、数据库目录和私有目录 700、文件 600；published 目录 755、文件 644。public UID/GID 为 `101:101`，只读挂载 published。不要使用 `chmod 777`，不要在服务运行时重新初始化权限。
 
 默认端口为管理 `127.0.0.1:18081`、订阅 `127.0.0.1:18080`。若冲突，统一调整 `compose.yaml`、`scripts/preflight.sh`、Tunnel 路由及相关部署测试；保持 loopback 绑定。预检只适用于首次启动，已有项目会占用自己的端口。
 
@@ -80,7 +80,7 @@ curl -i http://127.0.0.1:18080/
 
 管理域名必须先配置 Access，再开放路由。Host Header 保持与 `ADMIN_HOSTNAME` 一致。若 cloudflared 在单独容器内，容器的 loopback 并非宿主机，本指南的地址不能直接沿用；需自行配置网络并重新验证隔离。
 
-订阅域名无需交互登录：避免被通配符 Access 应用或 CAPTCHA/JS Challenge 覆盖。添加 Cache Rule，条件为订阅域名，选择 **Bypass cache**，确保其他规则或 Worker 不覆盖；若该域名曾缓存内容，先清除旧缓存。可参考 [Cloudflare Cache Rules](https://developers.cloudflare.com/cache/how-to/cache-rules/)。
+订阅域名无需交互登录：避免被通配符 Access 应用或 CAPTCHA/JS Challenge 覆盖。添加 Cache Rule，条件为订阅域名，选择 **Bypass cache**，确保其他规则不覆盖；可选撤销 Worker 的配置见 [边缘撤销指南](edge.md)；若该域名曾缓存内容，先清除旧缓存。可参考 [Cloudflare Cache Rules](https://developers.cloudflare.com/cache/how-to/cache-rules/)。
 
 项目生成的链接没有 `?k=` 等全局暗号。不要未经验证添加 URL 重写或缓存规则，否则可能使更新、撤销或客户端导入失效。
 

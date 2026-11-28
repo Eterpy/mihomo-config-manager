@@ -4,6 +4,7 @@ import runpy
 import shutil
 import subprocess
 import tarfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -25,18 +26,20 @@ def test_restore_reference_rejects_another_valid_preparation(upload, client, app
     prepare(archive, fresh, PASSWORD, 1024**3)
     expected = tmp_path / 'expected-proof'
     shutil.copyfile(fresh / '.restore-proof', expected)
-    verify_install(fresh, expected)
+    publications = tmp_path / "restore-published"
+    publications.mkdir()
+    verify_install(fresh, expected, publications)
     # The old directory is valid on its own, including its original proof.
     prior = tmp_path / 'prior-proof'
     shutil.copyfile(old / '.restore-proof', prior)
-    verify_install(old, prior)
+    verify_install(old, prior, publications)
     with pytest.raises(ValueError, match='identity'):
-        verify_install(old, expected)
+        verify_install(old, expected, publications)
     with pytest.raises(ValueError, match='external'):
-        verify_install(old, old / '.restore-proof')
+        verify_install(old, old / '.restore-proof', publications)
     expected.unlink()
     with pytest.raises(ValueError, match='proof'):
-        verify_install(fresh, expected)
+        verify_install(fresh, expected, publications)
 
 
 @pytest.mark.parametrize('state', ['prepared', 'old_moved', 'installed'])
@@ -52,6 +55,8 @@ def test_resume_binds_real_guard_to_current_restore(tmp_path, settings, state, m
     project = tmp_path / 'project'
     scripts = project / 'scripts'
     scripts.mkdir(parents=True)
+    (project / 'state').mkdir()
+    (project / 'published').mkdir()
     (scripts / 'backup.sh').write_text(script_source.read_text().replace('[ -t 0 ]', 'true'))
     (scripts / 'init-data.sh').write_text('exit 0\n')
     (project / '.env').touch()
@@ -70,7 +75,10 @@ def test_resume_binds_real_guard_to_current_restore(tmp_path, settings, state, m
         (candidate / '.restore-proof').write_text(token_fingerprint(con))
     store.close()
     (work / 'expected-proof').write_text((candidate / '.restore-proof').read_text() if matching else '0' * 64)
+    pending = project / 'published' / ('.pending-' + uuid.uuid4().hex)
+    pending.write_bytes(b'incomplete publication')
     if state == 'prepared':
+        (project / 'published' / ('a' * 64 + '.yaml')).write_bytes(b'old publication')
         (project / 'data/db').mkdir(parents=True)
         (project / 'data/db/.writer.lock').touch()
     binaries = tmp_path / 'bin'
@@ -85,7 +93,8 @@ case "$*" in
   "compose config") echo "name: test";;
   *app.restore_guard*)
     case "$*" in *'/restore-control/expected-proof') ;; *) exit 9;; esac
-    "$TEST_PYTHON" -m app.restore_guard "$TEST_PROJECT/data" "$TEST_PROJECT/.restore-work/expected-proof";;
+    case "$*" in *--clear-publication*) mode=--clear-publication;; *) mode=;; esac
+    "$TEST_PYTHON" -m app.restore_guard $mode "$TEST_PROJECT/data" "$TEST_PROJECT/published" "$TEST_PROJECT/state" "$TEST_PROJECT/.restore-work/expected-proof";;
   *) exit 0;;
 esac
 ''',
@@ -106,8 +115,22 @@ esac
         assert 'compose up -d --wait public' in log.read_text()
         assert not (project / '.restore-state').exists()
         assert not work.exists()
+        # The installed-phase guard is read-only; admin finishes interrupted publication cleanup.
+        assert pending.exists() == (state == 'installed')
+        from app.witness import read_json
+        assert read_json(project / 'state/token-witness.json')['committed'] == (project / 'data/.restore-proof').read_text()
+        recovered = Store(replace(settings, data_dir=project / 'data', state_dir=None, published_dir=None))
+        try:
+            assert recovered.preview(item['id']) == source.read_bytes()
+            assert len(list(recovered.published.iterdir())) == 1
+            assert not pending.exists()
+        finally:
+            recovered.close()
     else:
         assert 'compose up' not in log.read_text()
+        assert pending.read_bytes() == b'incomplete publication'
+        if state == 'prepared':
+            assert (project / 'published' / ('a' * 64 + '.yaml')).read_bytes() == b'old publication'
     assert saved_link.encode() not in result.stdout + result.stderr
 
 
@@ -124,6 +147,8 @@ def test_resume_moves_data_admin_never_opened(tmp_path, settings, lock):
     project = tmp_path / 'project'
     scripts = project / 'scripts'
     scripts.mkdir(parents=True)
+    (project / 'state').mkdir()
+    (project / 'published').mkdir()
     (scripts / 'backup.sh').write_text(script_source.read_text().replace('[ -t 0 ]', 'true'))
     (scripts / 'init-data.sh').write_text('exit 0\n')
     (project / '.env').touch()
@@ -157,7 +182,9 @@ def test_resume_moves_data_admin_never_opened(tmp_path, settings, lock):
 printf '%s\\n' "$*" >> "$AUDIT_LOG"
 case "$*" in
   "compose config") echo "name: test";;
-  *app.restore_guard*) "$TEST_PYTHON" -m app.restore_guard "$TEST_PROJECT/data" "$TEST_PROJECT/.restore-work/expected-proof";;
+  *app.restore_guard*)
+    case "$*" in *--clear-publication*) mode=--clear-publication;; *) mode=;; esac
+    "$TEST_PYTHON" -m app.restore_guard $mode "$TEST_PROJECT/data" "$TEST_PROJECT/published" "$TEST_PROJECT/state" "$TEST_PROJECT/.restore-work/expected-proof";;
   *) exit 0;;
 esac
 ''',

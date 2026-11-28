@@ -1,0 +1,21 @@
+name = "mcm-revocations"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = false
+preview_urls = false
+# Configure a route on the existing subscription hostname before deploying.
+# routes = [{ pattern = "<subscription-host>/*", zone_name = "<zone>" }]
+
+[vars]
+FAIL_MODE = "open"
+
+[[durable_objects.bindings]]
+name = "REVOCATIONS"
+class_name = "RevocationList"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RevocationList"]
+
+[observability]
+enabled = false

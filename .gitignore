@@ -65,3 +65,9 @@ restore-*/
 # Internal review notes
 /REVIEW_PLAN.md
 /ROLLBACK_PROTECTION_PLAN.md
+
+/published/
+/state/
+/edge/wrangler.toml
+.wrangler/
+/edge/.dev.vars

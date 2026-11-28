@@ -80,7 +80,7 @@ def test_successful_revocations_survive_restart(settings, tmp_path):
 
 @pytest.mark.parametrize("version,missing,allowed", [
     ("27.5.1", None, False), ("28.0.0", None, True), ("29.1.0", None, True), ("unknown", None, False),
-    ("29.1.0", "db", False), ("29.1.0", "private", False), ("29.1.0", "published", False),
+    ("29.1.0", "data/db", False), ("29.1.0", "data/private", False), ("29.1.0", "published", False),
 ])
 def test_preflight_requires_safe_loopback_engine(tmp_path, version, missing, allowed):
     original = Path(__file__).resolve().parents[1] / "scripts/preflight.sh"
@@ -92,9 +92,10 @@ def test_preflight_requires_safe_loopback_engine(tmp_path, version, missing, all
     script.write_bytes(original.read_bytes())
     (scripts / "check-compose-project.sh").write_bytes(original.with_name("check-compose-project.sh").read_bytes())
     (tmp_path / ".env").touch()
-    for directory in ("db", "private", "published"):
+    (tmp_path / "data").mkdir()
+    for directory in ("data/db", "data/private", "published", "state"):
         if directory != missing:
-            (tmp_path / "data" / directory).mkdir(parents=True)
+            (tmp_path / directory).mkdir(parents=True)
     commands = tmp_path / "bin"
     commands.mkdir()
     docker = commands / "docker"
@@ -106,4 +107,4 @@ def test_preflight_requires_safe_loopback_engine(tmp_path, version, missing, all
     result = subprocess.run(["sh", str(script)], env=dict(os.environ, PATH=f"{commands}:{os.environ['PATH']}", TEST_ENGINE_VERSION=version), capture_output=True)
     assert (result.returncode == 0) == allowed
     if missing:
-        assert f"缺少 data/{missing}" in result.stderr.decode()
+        assert f"缺少 {missing}" in result.stderr.decode()

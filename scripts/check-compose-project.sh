@@ -26,17 +26,17 @@ for id in $running; do
                 owner_dir=${value#owner=}
                 if [ -d "$owner_dir" ]; then
                     owner_dir=$(physical_dir "$owner_dir") || conflict
-                    case "$owner_dir" in "$root"|"$root/data"|"$root/data/"*) conflict;; esac
+                    case "$owner_dir" in "$root"|"$root/data"|"$root/data/"*|"$root/state"|"$root/state/"*|"$root/published"|"$root/published/"*) conflict;; esac
                 fi
                 continue;;
         esac
-        case "$value" in "$root"|"$root/data"|"$root/data/"*|18080|18081) conflict;; esac
+        case "$value" in "$root"|"$root/data"|"$root/data/"*|"$root/state"|"$root/state/"*|"$root/published"|"$root/published/"*|18080|18081) conflict;; esac
         case "$value" in /*) ;; *) continue;; esac
         if [ ! -e "$value" ] || ! resolved=$(realpath "$value" 2>/dev/null); then
             echo '无法核实容器路径。请确认挂载源存在，并使用有权遍历数据目录的账号重新检查。' >&2
             exit 1
         fi
-        case "$resolved" in "$root"|"$root/data"|"$root/data/"*) conflict;; esac
+        case "$resolved" in "$root"|"$root/data"|"$root/data/"*|"$root/state"|"$root/state/"*|"$root/published"|"$root/published/"*) conflict;; esac
     done <<EOF
 $details
 EOF

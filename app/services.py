@@ -2,6 +2,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 import errno
 import fcntl
 import hashlib
+from itertools import chain
 import logging
 import os
 import re
@@ -15,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .database import Database
+from .edge import EdgeRevocations
+from .witness import Witness
 from .errors import AppError, CurrentVersionError, MissingDatabase
 from .settings import Settings
 from .validation import display_name
@@ -90,13 +93,16 @@ class Store:
         self.settings = settings
         self.root = settings.data_dir
         self.private = self.root / "private"
-        self.published = self.root / "published"
+        self.published = settings.published_dir
+        self.witness = Witness(settings.state_dir)
+        self.edge = None
+        self._state_lock = None
         self.incoming = self.private / ".incoming"
         self.lock = threading.RLock()
         self.snapshotting = False
         self.failed = False
         self.ready = False
-        for directory, mode in [(self.root, 0o700), (self.root / "db", 0o700), (self.private, 0o700), (self.incoming, 0o700), (self.published, 0o755)]:
+        for directory, mode in [(self.root, 0o700), (self.root / "db", 0o700), (self.private, 0o700), (self.incoming, 0o700), (self.published, 0o755), (settings.state_dir, 0o700)]:
             directory.mkdir(parents=True, exist_ok=True, mode=mode)
             if directory.is_symlink():
                 raise RuntimeError("数据目录不能是符号链接")
@@ -104,6 +110,9 @@ class Store:
         self._lockfile = (self.root / "db" / ".writer.lock").open("a")
         try:
             fcntl.flock(self._lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fd = os.open(settings.state_dir / '.writer.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            self._state_lock = os.fdopen(fd, 'w')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             path = self.root / "db" / "manager.sqlite3"
             marker = path.with_name(".initialized")
             if path.is_symlink() or marker.is_symlink():
@@ -113,7 +122,11 @@ class Store:
                 with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
                     version = con.execute("PRAGMA user_version").fetchone()[0]
             backups = self.root / "backups"
-            if not version and (marker.exists() or any(p != self.incoming for p in self.private.iterdir())
+            legacy = self.root / "published"
+            if legacy.is_symlink():
+                raise MissingDatabase("旧发布目录不能是符号链接")
+            if not version and (marker.exists() or self.witness.path.exists() or self.witness.path.is_symlink()
+                                or (legacy.exists() and any(legacy.iterdir())) or any(p != self.incoming for p in self.private.iterdir())
                                 or any(self.published.iterdir()) or backups.is_symlink()
                                 or (backups.exists() and any(backups.iterdir()))
                                 or any(path.parent.glob("manager.sqlite3-*"))):
@@ -124,12 +137,18 @@ class Store:
                     os.fchmod(stream.fileno(), 0o600)
                     os.fsync(stream.fileno())
                 sync_dir(path.parent)
+            self.edge = EdgeRevocations(settings)
             self.recover()
+            self.edge.start()
         except Exception:
             self.close()
             raise
 
     def close(self):
+        if self.edge:
+            self.edge.close()
+        if self._state_lock:
+            self._state_lock.close()
         if not self._lockfile.closed:
             fcntl.flock(self._lockfile, fcntl.LOCK_UN)
             self._lockfile.close()
@@ -234,8 +253,17 @@ class Store:
             os.chmod(destination, 0o644)
 
     def _withdraw(self, token):
-        self._token_path(token).unlink(missing_ok=True)
+        publication = self._token_path(token)
+        publication.unlink(missing_ok=True)
         sync_dir(self.published)
+        # During upgrade the intent still identifies this token. Retire its old
+        # copy durably before _finish drops that evidence from SQLite.
+        legacy = self.root / "published"
+        if legacy.exists():
+            with open_directory(legacy) as directory:
+                with suppress(FileNotFoundError):
+                    os.unlink(publication.name, dir_fd=directory)
+                os.fsync(directory)
 
     def _finish(self, config_id):
         with self.db.connect() as con:
@@ -243,13 +271,15 @@ class Store:
             op = con.execute("SELECT * FROM operations WHERE config_id = ?", (config_id,)).fetchone()
         if op and op["old_token"] and op["old_token"] != row["token"]:
             self._withdraw(op["old_token"])
+            self.edge.enqueue(op["old_token"])
         if row["status"] == "deleting":
             self._withdraw(row["token"])
+            self.edge.enqueue(row["token"])
             directory = self.private / config_id
             if directory.exists():
                 shutil.rmtree(directory)
                 sync_dir(self.private)
-            with self.db.connect() as con:
+            with self.witness.transaction(self.db) as con:
                 con.execute("DELETE FROM configs WHERE id = ?", (config_id,))
             return
         if row["enabled"]:
@@ -287,8 +317,13 @@ class Store:
         if invalid:
             raise MissingDatabase(mismatch)
         known = {row[0] for row in con.execute("SELECT token FROM configs UNION SELECT old_token FROM operations")}
-        for path in self.published.iterdir():
-            if path.suffix == ".yaml" and TOKEN.fullmatch(path.stem) and path.stem not in known:
+        legacy = self.root / "published"
+        for path in chain(self.published.iterdir(), legacy.iterdir() if legacy.exists() else ()):
+            if path.name.startswith(".pending-"):
+                continue
+            if path.suffix != ".yaml" or not TOKEN.fullmatch(path.stem):
+                raise MissingDatabase("公开目录含有未识别的文件，已停止启动，请核对发布目录挂载。")
+            if path.stem not in known:
                 raise MissingDatabase(mismatch)
         uncommitted = []
         for row in con.execute("SELECT id, version, status FROM configs"):
@@ -327,8 +362,13 @@ class Store:
         with self.lock:
             self.ready = False
             with self.db.connect() as con:
+                first_use = not (self.witness.path.exists() or self.witness.path.is_symlink())
+                if not first_use:
+                    self.witness.reconcile(con)
                 uncommitted = self._inspect_recovery(con)
                 ids = [r[0] for r in con.execute("SELECT config_id FROM operations")]
+                if first_use:
+                    self.witness.reconcile(con)
             for path in uncommitted:
                 self._quarantine(path)
             for config_id in ids:
@@ -359,6 +399,16 @@ class Store:
                     isolated += 1
             if isolated:
                 log.warning("private_entries_quarantined count=%d", isolated)
+            legacy = self.root / "published"
+            if legacy.exists():
+                with open_directory(legacy) as fd:
+                    names = os.listdir(fd)
+                    for name in names:
+                        os.unlink(name, dir_fd=fd)
+                    os.fsync(fd)
+                legacy.rmdir()
+                sync_dir(self.root)
+                log.info("legacy_publications_removed count=%d", len(names))
             self.failed = False
             self.ready = True
 
@@ -376,7 +426,7 @@ class Store:
         with self.lock:
             self._writable()
             try:
-                with self.db.connect() as con:
+                with self.witness.transaction(self.db) as con:
                     if con.execute("SELECT 1 FROM configs WHERE name = ?", (name,)).fetchone():
                         raise AppError(409, "显示名称已存在，请修改名称")
                     token = self._new_token(con)
@@ -429,7 +479,7 @@ class Store:
         with self.lock:
             self._writable()
             try:
-                with self.db.connect() as con:
+                with self.witness.transaction(self.db) as con:
                     row = self._row(con, config_id)
                     if expected_updated_at is not None:
                         self.check_revision(row, "updated_at", expected_updated_at)
@@ -438,7 +488,7 @@ class Store:
                     state = "deleting" if action == "delete" else "pending"
                     con.execute("UPDATE configs SET token=?, enabled=?, status=?, updated_at=? WHERE id=?", (token, int(enabled), state, next_update(row["updated_at"]), config_id))
                     con.execute("INSERT INTO operations VALUES (?, ?)", (config_id, row["token"] if action == "rotate-token" else None))
-            except sqlite3.Error:
+            except (OSError, sqlite3.Error):
                 self.failed = True
                 raise AppError(503, "数据库写入失败，请重启管理端恢复") from None
             self._complete(config_id)
