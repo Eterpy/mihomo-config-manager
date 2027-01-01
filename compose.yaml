@@ -48,7 +48,7 @@ services:
       driver: json-file
       options: {max-size: "5m", max-file: "2"}
   public:
-    image: nginx/nginx-unprivileged:1.30.6-alpine3.24@sha256:ea4fd7ab5a8dc6348c18240bd3546f355f8373cd8f112580f7d8bd8ff5a74772
+    image: nginx/nginx-unprivileged:1.30.9-alpine3.24@sha256:b9d79d7aac95e04034fa9db151ec63d82bf3f9dd5fdeca24407901e1e9ff8509
     user: "101:101"
     entrypoint: [nginx]
     command: [-g, "daemon off;"]
